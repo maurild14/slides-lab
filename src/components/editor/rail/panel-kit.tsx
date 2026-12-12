@@ -135,6 +135,7 @@ export function SearchInput({
  * ghost follows the cursor over the canvas and the drop lands where you let go.
  */
 export function armInsert(e: React.PointerEvent, insert: () => void) {
+  if (e.button !== 0 || !e.isPrimary) return;
   e.preventDefault();
   try {
     e.currentTarget.setPointerCapture(e.pointerId);

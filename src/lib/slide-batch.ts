@@ -11,14 +11,11 @@
  */
 
 import { scaleStyleLengths, reflowTransform } from "./slide-reflow";
-import type { Box } from "./canvas-utils";
+import { elementChildren, getSlideRoot, isElementNode, nextZIndex, type Box } from "./canvas-utils";
 
 function parse(html: string): { doc: Document; root: HTMLElement } {
   const doc = new DOMParser().parseFromString(`<body>${html}</body>`, "text/html");
-  const first = Array.from(doc.body.children).find(
-    (el): el is HTMLElement => el instanceof HTMLElement
-  );
-  return { doc, root: first ?? doc.body };
+  return { doc, root: getSlideRoot(doc) };
 }
 
 function serialize(doc: Document): string {
@@ -44,14 +41,9 @@ export function appendElementToHtml(html: string, elementHtml: string): string {
   const template = doc.createElement("template");
   template.innerHTML = elementHtml;
 
-  let z = 1;
-  for (const child of Array.from(root.children)) {
-    const value = Number.parseInt((child as HTMLElement).style?.zIndex || "", 10);
-    if (Number.isFinite(value)) z = Math.max(z, value + 1);
-  }
-
+  let z = nextZIndex(root);
   for (const node of Array.from(template.content.children)) {
-    if (!(node instanceof HTMLElement)) continue;
+    if (!isElementNode(node)) continue;
     // The source element was already absolute on its own slide; keep the
     // coordinates so "aplicar a todas" lands the footer in the same corner.
     node.style.position = node.style.position || "absolute";
@@ -69,17 +61,22 @@ export function appendElementToHtml(html: string, elementHtml: string): string {
  * skipped rather than guessed at: they follow the root's own box and re-centre
  * with it.
  */
+function inlinePosition(el: HTMLElement) {
+  const { left, top } = el.style;
+  if (!left.endsWith("px") || !top.endsWith("px")) return null;
+  return { left: Number.parseFloat(left), top: Number.parseFloat(top) };
+}
+
 function inlineBox(el: HTMLElement): Box | null {
   const px = (v: string) => {
     const n = Number.parseFloat(v);
     return v.endsWith("px") && Number.isFinite(n) ? n : null;
   };
-  const left = px(el.style.left);
-  const top = px(el.style.top);
+  const position = inlinePosition(el);
   const width = px(el.style.width);
   const height = px(el.style.height);
-  if (left === null || top === null || width === null || height === null) return null;
-  return { left, top, width, height };
+  if (!position || width === null || height === null) return null;
+  return { ...position, width, height };
 }
 
 function unionOf(boxes: Box[]): Box | null {
@@ -106,9 +103,18 @@ export function reflowSlideHtml(
 ): string {
   const { doc, root } = parse(html);
 
-  const children = Array.from(root.children).filter(
-    (el): el is HTMLElement => el instanceof HTMLElement
-  );
+  // Arrow presets use CSS sizes, while icon presets use SVG presentation
+  // attributes. Give both the same geometry before measuring and scaling.
+  for (const svg of root.querySelectorAll("svg")) {
+    for (const axis of ["width", "height"] as const) {
+      const value = svg.getAttribute(axis);
+      if (!svg.style[axis] && value && /^\d+(?:\.\d+)?(?:px)?$/.test(value)) {
+        svg.style[axis] = `${Number.parseFloat(value)}px`;
+      }
+    }
+  }
+
+  const children = elementChildren(root);
   const bounds = unionOf(
     children.map(inlineBox).filter((b): b is Box => b !== null)
   );
@@ -123,7 +129,8 @@ export function reflowSlideHtml(
   }
 
   for (const child of children) {
-    const box = inlineBox(child);
+    // A positioned layer with height:auto still needs the same translation.
+    const box = inlinePosition(child);
     if (!box) continue;
     child.style.left = `${Math.round(box.left + dx)}px`;
     child.style.top = `${Math.round(box.top + dy)}px`;

@@ -21,6 +21,7 @@ import {
 import { reflowTransform, scaleStyleLengths } from "../src/lib/slide-reflow.ts";
 import { findIssues, type MeasuredBox } from "../src/lib/slide-audit-rules.ts";
 import { ENGINES, statusForSlowItem } from "../src/lib/agents.ts";
+import { extractFontFamilies } from "../src/lib/font-families.ts";
 import { findUploadRefs, isUploadImageUrl, resolveUploadPath } from "../src/lib/upload-paths.ts";
 import {
   alignOffset,
@@ -30,10 +31,12 @@ import {
   clampZoom,
   computeSnap,
   distributeOffsets,
+  fitImage,
   resizeBox,
   rotateVec,
   scaleBoxWithin,
   snapAngle,
+  ungroupPosition,
   unionBox,
   zoomPanAt,
   MAX_ZOOM,
@@ -72,6 +75,15 @@ const box = (left: number, top: number, width = 200, height = 100): Box => ({
 });
 const near = (a: number, b: number, msg: string, eps = 1e-6) =>
   assert.ok(Math.abs(a - b) < eps, `${msg} (got ${a}, want ${b})`);
+
+/* ---------------------------------------------- insertion / ungrouping */
+
+assert.deepEqual(fitImage(324, H, 100, 300), { width: 324, height: 972 });
+assert.deepEqual(fitImage(324, H, 100, 600), { width: 225, height: H });
+assert.deepEqual(fitImage(324, H, 400, 200), { width: 324, height: 162 });
+assert.deepEqual(ungroupPosition(box(100, 50), box(10, 20, 20, 20), 0), { left: 110, top: 70 });
+assert.deepEqual(ungroupPosition(box(100, 50), box(10, 20, 20, 20), 90), { left: 210, top: 10 });
+assert.deepEqual(ungroupPosition(box(100, 50), box(90, 40, 20, 20), 45), { left: 190, top: 90 });
 
 /* ----------------------------------------------------------- snapping */
 
@@ -858,6 +870,14 @@ const fake = (
 {
   // The escaped form is what the canvas produces, and missing it shipped
   // carousels whose images were simply absent from the PNG.
+  assert.deepEqual(
+    extractFontFamilies('<p style="font-family: &quot;Open Sans&quot;, sans-serif">A</p><b style="font: bold 30px/1.2 Space Grotesk">B</b>'),
+    ["Open Sans", "Space Grotesk"]
+  );
+  assert.deepEqual(
+    findUploadRefs('<img SRC = "/uploads/a.png?v=2&amp;k=3"><img src=/uploads/b.jpg><i style="background:url( &quot;/uploads/x.png#view&quot; )">'),
+    ["/uploads/a.png?v=2&amp;k=3", "/uploads/b.jpg", "/uploads/x.png#view"]
+  );
   assert.deepEqual(
     findUploadRefs('<div style="background-image: url(&quot;/uploads/a.png&quot;)"></div>'),
     ["/uploads/a.png"],

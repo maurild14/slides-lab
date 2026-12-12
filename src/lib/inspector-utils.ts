@@ -51,6 +51,8 @@ export const INSPECTOR_STYLE = `
     outline-offset: 1px;
   }
   [contenteditable="true"] * { cursor: text !important; user-select: text !important; }
+  html[data-oc-proxy] [contenteditable="true"],
+  html[data-oc-proxy] [contenteditable="true"] * { color: transparent !important; text-shadow: none !important; }
 `;
 
 /**
@@ -251,10 +253,15 @@ export function replaceTextPreservingFormatting(
  * persisted to slide storage.
  */
 export function stripInspectorAttrs(html: string): string {
-  return html
-    .replace(new RegExp(`\\s${OC_ATTR_HOVER}(="[^"]*")?`, "g"), "")
-    .replace(new RegExp(`\\s${OC_ATTR_SELECTED}(="[^"]*")?`, "g"), "")
-    // In-place text editing sets this on the element being typed into. An
-    // interrupted session must never leave it in the saved slide.
-    .replace(/\scontenteditable(="[^"]*")?/gi, "");
+  const attrs = [OC_ATTR_HOVER, OC_ATTR_SELECTED, OC_ATTR_BUSY, "contenteditable"];
+  if (!attrs.some((attr) => html.includes(attr))) return html;
+  // The words can also occur in copy, CSS, or attribute values. Parse in an
+  // inert template so only real editor attributes are removed.
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const selector = attrs.map((attr) => `[${attr}]`).join(",");
+  for (const el of template.content.querySelectorAll(selector)) {
+    for (const attr of attrs) el.removeAttribute(attr);
+  }
+  return template.innerHTML;
 }

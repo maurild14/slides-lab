@@ -8,6 +8,7 @@ import {
   boxFromPoints,
   boxesIntersect,
   computeSnap,
+  DROP_WIDTH_RATIO,
   duplicateElements,
   elementChildren,
   getRotation,
@@ -15,9 +16,10 @@ import {
   getSlideRoot,
   insertFloatingImage,
   insertSnippet,
+  isEditableLayer,
   isGroup,
-  isLocked,
   makeFloating,
+  measureImage,
   readBox,
   resolveTarget,
   resizeBox,
@@ -38,6 +40,7 @@ import {
   OC_ATTR_HOVER,
   OC_ATTR_SELECTED,
   isSelectable,
+  replaceTextPreservingFormatting,
 } from "@/lib/inspector-utils";
 import { elementKind, type DragPayload } from "@/lib/slide-elements";
 import { SelectionFrame, GestureReadout } from "./SelectionFrame";
@@ -46,6 +49,14 @@ import type { CanvasCommands } from "./canvas-commands";
 
 /** Screen pixels the pointer must travel before a press becomes a drag. */
 const DRAG_THRESHOLD = 4;
+
+/** Native fields, chat and open dialogs own their input, including paste. */
+function ownsInput(event: Event) {
+  const el = event.target as HTMLElement | null;
+  return event.defaultPrevented || el?.isContentEditable ||
+    /^(INPUT|TEXTAREA|SELECT)$/.test(el?.tagName ?? "") ||
+    !!document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]');
+}
 
 interface OverlayItem {
   el: HTMLElement;
@@ -121,6 +132,50 @@ const blockAutoScroll = (event: Event) => {
 };
 
 /**
+ * WebKit also blocks listeners installed by the parent in a scriptless frame.
+ * Test the capability and, only there, route pointers through the parent.
+ * The slide stays sandboxed and hit testing still uses its own document.
+ */
+function pointerSurface(doc: Document) {
+  let received = false;
+  const probe = () => { received = true; };
+  doc.addEventListener("oc-probe", probe);
+  doc.dispatchEvent(new Event("oc-probe"));
+  doc.removeEventListener("oc-probe", probe);
+  if (received) return null;
+  const surface = document.createElement("div");
+  surface.style.cssText = "position:absolute;inset:0;touch-action:none";
+  doc.defaultView?.frameElement?.parentElement?.appendChild(surface);
+  return surface;
+}
+
+/** Never copy slide HTML to the unsandboxed page. Only plain text and layout. */
+function textField(surface: HTMLElement, el: HTMLElement, scale: number) {
+  const field = document.createElement("div");
+  const style = el.ownerDocument.defaultView!.getComputedStyle(el);
+  const rect = el.getBoundingClientRect();
+  const { width, height } = readBox(el);
+  field.contentEditable = "plaintext-only";
+  field.textContent = el.textContent;
+  for (const prop of [
+    "font-family", "font-size", "font-style", "font-weight", "line-height",
+    "letter-spacing", "color", "text-align", "text-transform", "padding", "direction",
+  ]) {
+    field.style.setProperty(prop, style.getPropertyValue(prop));
+  }
+  Object.assign(field.style, {
+    position: "absolute", cursor: "text", whiteSpace: "pre-wrap", outline: "none",
+    left: `${(rect.left + rect.width / 2) * scale - width / 2}px`,
+    top: `${(rect.top + rect.height / 2) * scale - height / 2}px`,
+    width: `${width}px`, height: `${height}px`,
+    transform: `scale(${scale}) rotate(${getRotation(el)}deg)`,
+  });
+  field.oninput = () => replaceTextPreservingFormatting(el, field.innerText);
+  surface.appendChild(field);
+  return field;
+}
+
+/**
  * Direct manipulation layer for a slide.
  *
  * Everything visible here is drawn in the *parent* document and positioned
@@ -171,7 +226,8 @@ export function SlideCanvas({
   const metricsRef = useRef<SlideMetrics | null>(null);
   const gestureRef = useRef<string | null>(null);
   /** The element currently being typed into, plus how to end the session. */
-  const editRef = useRef<{ el: HTMLElement; stop: () => void } | null>(null);
+  const [editingText, setEditingText] = useState(false);
+  const editRef = useRef<{ field: HTMLElement; stop: (commit: boolean) => void } | null>(null);
   /** Last press, so a second one on the same element reads as a double click. */
   const lastDownRef = useRef<{ el: HTMLElement; at: number } | null>(null);
   const tryTextEditRef = useRef<(hit: HTMLElement | null, point: { x: number; y: number }) => boolean>(() => false);
@@ -197,6 +253,7 @@ export function SlideCanvas({
     onUndo,
     onRedo,
     onUploadImage,
+    onDragResolved,
     dimensions,
     scale,
   });
@@ -217,6 +274,7 @@ export function SlideCanvas({
       onUndo,
       onRedo,
       onUploadImage,
+      onDragResolved,
       dimensions,
       scale,
     };
@@ -234,10 +292,14 @@ export function SlideCanvas({
    * touch and false for a keyboard press — which is how the drop below knows
    * there is no pointerup coming and it has to place the item itself.
    */
-  const pointerDownRef = useRef(false);
+  const pointerDownRef = useRef<PointerEvent | null>(null);
   useEffect(() => {
-    const down = () => (pointerDownRef.current = true);
-    const up = () => (pointerDownRef.current = false);
+    const down = (event: PointerEvent) => {
+      if (event.isPrimary) pointerDownRef.current = event;
+    };
+    const up = (event: PointerEvent) => {
+      if (pointerDownRef.current?.pointerId === event.pointerId) pointerDownRef.current = null;
+    };
     // Capture, so this lands before React's own handler arms the insert.
     window.addEventListener("pointerdown", down, true);
     window.addEventListener("pointerup", up, true);
@@ -300,7 +362,7 @@ export function SlideCanvas({
             height: b.height * m.scale,
           },
           angle: getRotation(el),
-          locked: isLocked(el),
+          locked: !isEditableLayer(el),
         });
       }
       const union = items.length > 1 ? unionBox(items.map((i) => i.box)) : null;
@@ -373,6 +435,7 @@ export function SlideCanvas({
       origin: { screenX: number; screenY: number };
     }) => {
       const { kind, target, pointerId, origin } = opts;
+      const doc = getDoc();
       let moved = false;
       setBusy(kind);
 
@@ -384,7 +447,7 @@ export function SlideCanvas({
 
       const move = (event: Event) => {
         const e = event as PointerEvent;
-        if (e.pointerId !== pointerId) return;
+        if (e.pointerId !== pointerId || !latest.current.enabled || doc !== getDoc()) return;
         if (
           !moved &&
           Math.hypot(e.screenX - origin.screenX, e.screenY - origin.screenY) <
@@ -413,14 +476,14 @@ export function SlideCanvas({
         setGuides([]);
         setMarquee(null);
         setReadout(null);
-        opts.onEnd(e, moved);
+        if (latest.current.enabled && doc === getDoc()) opts.onEnd(e, moved);
       };
 
       target.addEventListener("pointermove", move);
       target.addEventListener("pointerup", end);
       target.addEventListener("pointercancel", end);
     },
-    [setBusy]
+    [setBusy, getDoc]
   );
 
   /* ------------------------------------------------------------ move drag */
@@ -435,7 +498,7 @@ export function SlideCanvas({
       screen: { screenX: number; screenY: number },
       onEnd?: (moved: boolean) => void
     ) => {
-      const movable = targets.filter((el) => !isLocked(el));
+      const movable = targets.filter(isEditableLayer);
       if (movable.length === 0) return;
 
       const m = metricsRef.current;
@@ -521,7 +584,7 @@ export function SlideCanvas({
       pointerId: number,
       screen: { screenX: number; screenY: number }
     ) => {
-      const targets = latest.current.selection.filter((el) => !isLocked(el));
+      const targets = latest.current.selection.filter(isEditableLayer);
       if (targets.length === 0) return;
 
       const starts = targets.map((el) => ({ el, box: readBox(el) }));
@@ -593,7 +656,7 @@ export function SlideCanvas({
       screen: { screenX: number; screenY: number }
     ) => {
       const el = latest.current.selection[0];
-      if (!el || isLocked(el)) return;
+      if (!el || !isEditableLayer(el)) return;
 
       const box = readBox(el);
       const center = {
@@ -718,16 +781,31 @@ export function SlideCanvas({
     const win = doc?.defaultView;
     if (!doc?.body || !win) return;
 
-    // Inside the iframe the viewport *is* the slide: it is laid out at the
-    // slide's true pixel size and only then scaled by a transform, so a client
-    // coordinate here already is a slide coordinate.
-    const toSlide = (e: PointerEvent) => ({ x: e.clientX, y: e.clientY });
+    const surface = pointerSurface(doc);
+    const events = surface ?? doc;
+    const toSlide = (e: MouseEvent) => {
+      const m = metricsRef.current;
+      return surface && m
+        ? toSlideCoords(e.clientX, e.clientY, m)
+        : { x: e.clientX, y: e.clientY };
+    };
+    const hitTest = (e: MouseEvent) => {
+      if (!surface) return e.target as Element | null;
+      const point = toSlide(e);
+      return doc.elementFromPoint(point.x, point.y);
+    };
 
-    const stopEditing = () => {
+    const stopEditing = (commit = true) => {
       const active = editRef.current;
       if (!active) return;
       editRef.current = null;
-      active.stop();
+      setEditingText(false);
+      active.stop(commit);
+    };
+
+    const onOutside = (event: PointerEvent) => {
+      const active = editRef.current;
+      if (active && !active.field.contains(event.target as Node)) stopEditing();
     };
 
     /**
@@ -739,15 +817,24 @@ export function SlideCanvas({
      */
     const startEditing = (el: HTMLElement, clientX: number, clientY: number) => {
       stopEditing();
+      const before = el.innerHTML;
+      const m = metricsRef.current;
+      const field = surface && m ? textField(surface, el, m.scale) : el;
+      if (field !== el) {
+        doc.documentElement.setAttribute("data-oc-proxy", "");
+        clientX = m!.rect.left + clientX * m!.scale;
+        clientY = m!.rect.top + clientY * m!.scale;
+      }
       el.setAttribute("contenteditable", "true");
-      el.focus();
+      field.focus({ preventScroll: true });
+      setEditingText(true);
 
-      const withCaret = doc as Document & {
+      const withCaret = field.ownerDocument as Document & {
         caretRangeFromPoint?: (x: number, y: number) => Range | null;
       };
       const range = withCaret.caretRangeFromPoint?.(clientX, clientY);
-      const sel = win.getSelection();
-      if (range && sel) {
+      const sel = withCaret.getSelection();
+      if (range && sel && field.contains(range.startContainer)) {
         sel.removeAllRanges();
         sel.addRange(range);
       }
@@ -760,17 +847,27 @@ export function SlideCanvas({
           stopEditing();
         }
       };
-      el.addEventListener("keydown", onKey);
+      const onBlur = () => stopEditing();
+      field.addEventListener("keydown", onKey);
+      field.addEventListener("blur", onBlur);
 
       editRef.current = {
-        el,
-        stop: () => {
-          el.removeEventListener("keydown", onKey);
+        field,
+        stop: (commit) => {
+          field.removeEventListener("keydown", onKey);
+          field.removeEventListener("blur", onBlur);
+          if (field !== el) {
+            field.remove();
+            doc.documentElement.removeAttribute("data-oc-proxy");
+          }
           el.removeAttribute("contenteditable");
           // A caret left behind blinks in a slide nobody can type into.
-          win.getSelection()?.removeAllRanges();
-          el.blur();
-          latest.current.onCommit();
+          sel?.removeAllRanges();
+          field.blur();
+          if (commit && latest.current.enabled && getDoc() === doc &&
+              isEditableLayer(el) && before !== el.innerHTML) {
+            latest.current.onCommit();
+          }
         },
       };
     };
@@ -781,7 +878,7 @@ export function SlideCanvas({
       const last = lastDownRef.current;
       const isDouble = hit !== null && last !== null && last.el === hit && now - last.at < 400;
       lastDownRef.current = hit ? { el: hit, at: now } : null;
-      if (!isDouble || !hit || isLocked(hit) || elementKind(hit) !== "text") return false;
+      if (!isDouble || !hit || !isEditableLayer(hit) || elementKind(hit) !== "text") return false;
       lastDownRef.current = null;
       latest.current.onSelectionChange([hit]);
       startEditing(hit, point.x, point.y);
@@ -795,13 +892,13 @@ export function SlideCanvas({
       if (editing) {
         // Inside the text being edited a press is caret placement, and the
         // browser does that better than we would. Anywhere else ends it.
-        if (editing.el.contains(e.target as Node)) return;
+        if (editing.field.contains(e.target as Node)) return;
         stopEditing();
       }
       if (!latest.current.enabled || gestureRef.current) return;
       if (e.button !== 0 && e.button !== 1) return;
 
-      const html = doc.documentElement;
+      const html = surface ?? doc.documentElement;
       const origin = toSlide(e);
       const screen = { screenX: e.screenX, screenY: e.screenY };
 
@@ -812,7 +909,7 @@ export function SlideCanvas({
       }
 
       const root = getSlideRoot(doc);
-      const raw = e.target as Element | null;
+      const raw = hitTest(e);
       const hit =
         raw && isSelectable(raw) && raw !== root ? resolveTarget(raw, root) : null;
 
@@ -856,8 +953,8 @@ export function SlideCanvas({
     };
 
     const onOver = (event: Event) => {
-      if (gestureRef.current || !latest.current.enabled) return;
-      const raw = (event as MouseEvent).target as Element | null;
+      if (gestureRef.current || editRef.current || !latest.current.enabled) return;
+      const raw = hitTest(event as MouseEvent);
       doc
         .querySelectorAll(`[${OC_ATTR_HOVER}]`)
         .forEach((n) => n.removeAttribute(OC_ATTR_HOVER));
@@ -881,7 +978,7 @@ export function SlideCanvas({
       if (!latest.current.enabled) return;
       const m = metricsRef.current;
       const root = getSlideRoot(doc);
-      const raw = e.target as Element | null;
+      const raw = hitTest(e);
       const hit =
         raw && isSelectable(raw) && raw !== root ? resolveTarget(raw, root) : null;
       if (hit && !latest.current.selection.includes(hit)) {
@@ -891,8 +988,8 @@ export function SlideCanvas({
       }
       if (!m) return;
       setMenuAt({
-        x: m.rect.left + e.clientX * m.scale,
-        y: m.rect.top + e.clientY * m.scale,
+        x: surface ? e.clientX : m.rect.left + e.clientX * m.scale,
+        y: surface ? e.clientY : m.rect.top + e.clientY * m.scale,
       });
     };
 
@@ -915,26 +1012,31 @@ export function SlideCanvas({
       else latest.current.onPanBy(0, -e.deltaY);
     };
 
-    doc.addEventListener("mousedown", blockAutoScroll, true);
-    doc.addEventListener("pointerdown", onPointerDown, true);
-    doc.addEventListener("mouseover", onOver, true);
-    doc.addEventListener("mouseleave", onOut, true);
-    doc.addEventListener("contextmenu", onContextMenu, true);
-    doc.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    const overEvent = surface ? "pointermove" : "mouseover";
+    window.addEventListener("pointerdown", onOutside, true);
+    events.addEventListener("mousedown", blockAutoScroll, true);
+    events.addEventListener("pointerdown", onPointerDown, true);
+    events.addEventListener(overEvent, onOver, true);
+    events.addEventListener("mouseleave", onOut, true);
+    events.addEventListener("contextmenu", onContextMenu, true);
+    // Wheel events on the parent surface already bubble to the canvas backdrop.
+    if (!surface) doc.addEventListener("wheel", onWheel, { passive: false, capture: true });
 
     return () => {
       tryTextEditRef.current = () => false;
       lastDownRef.current = null;
+      window.removeEventListener("pointerdown", onOutside, true);
       // React flushes passive cleanups after the DOM node is already detached,
       // and a discarded frame throws SecurityError on any access. Its listeners
       // died with it, so there is nothing left to remove.
       try {
-        stopEditing();
-        doc.removeEventListener("mousedown", blockAutoScroll, true);
-        doc.removeEventListener("pointerdown", onPointerDown, true);
-        doc.removeEventListener("mouseover", onOver, true);
-        doc.removeEventListener("mouseleave", onOut, true);
-        doc.removeEventListener("contextmenu", onContextMenu, true);
+        stopEditing(false);
+        surface?.remove();
+        events.removeEventListener("mousedown", blockAutoScroll, true);
+        events.removeEventListener("pointerdown", onPointerDown, true);
+        events.removeEventListener(overEvent, onOver, true);
+        events.removeEventListener("mouseleave", onOut, true);
+        events.removeEventListener("contextmenu", onContextMenu, true);
         doc.removeEventListener("wheel", onWheel, true);
       } catch {
         /* the iframe is gone */
@@ -1001,17 +1103,11 @@ export function SlideCanvas({
     const doc = getDoc();
     const frameWin = doc?.defaultView ?? null;
 
-    const isTyping = (target: EventTarget | null) => {
-      const el = target as HTMLElement | null;
-      if (!el || typeof el.tagName !== "string") return false;
-      return (
-        /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable === true
-      );
-    };
-
     const onKeyDown = (event: Event) => {
       const e = event as KeyboardEvent;
-      if (isTyping(e.target)) return;
+      if (ownsInput(e) || e.isComposing) return;
+      if ((e.key === "Tab" || e.code === "Space") && e.target instanceof Element &&
+          e.target.closest('a, button, [role="button"], [tabindex]')) return;
       const { commands: cmd, enabled: on } = latest.current;
       const mod = e.ctrlKey || e.metaKey;
 
@@ -1038,6 +1134,7 @@ export function SlideCanvas({
         return;
       }
 
+      if (!on) return;
       if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) latest.current.onRedo();
@@ -1050,8 +1147,6 @@ export function SlideCanvas({
         return;
       }
 
-      if (!on) return;
-
       if (mod) {
         const key = e.key.toLowerCase();
         // Alt is the style brush: same copy/paste keys, the look only.
@@ -1061,6 +1156,7 @@ export function SlideCanvas({
           else cmd.pasteStyle();
           return;
         }
+        if (key === "v" && !cmd.hasClipboard) return;
         const actions: Record<string, () => void> = {
           d: cmd.duplicate,
           c: cmd.copy,
@@ -1162,29 +1258,38 @@ export function SlideCanvas({
 
   useEffect(() => {
     const onPaste = async (e: ClipboardEvent) => {
-      if (!latest.current.enabled) return;
+      if (!latest.current.enabled || ownsInput(e) || editRef.current) return;
+      const m = readMetrics();
+      if (!m) return;
       const file = Array.from(e.clipboardData?.files ?? []).find((f) =>
         f.type.startsWith("image/")
       );
       if (!file) return; // Element paste is handled by the keyboard shortcut.
       e.preventDefault();
       const url = await latest.current.onUploadImage(file);
-      const m = metricsRef.current;
-      if (!url || !m) return;
+      if (!url) return;
+      const size = await measureImage(url, Math.round(m.slideW * DROP_WIDTH_RATIO), m.slideH);
+      if (!latest.current.enabled || getDoc() !== m.doc) return;
       const img = insertFloatingImage(
         m.doc,
         url,
         { x: m.slideW / 2, y: m.slideH / 2 },
         m.slideW,
-        m.slideH
+        m.slideH,
+        size
       );
       latest.current.onSelectionChange([img]);
       latest.current.onCommit();
     };
 
+    const doc = getDoc();
     window.addEventListener("paste", onPaste);
-    return () => window.removeEventListener("paste", onPaste);
-  }, []);
+    doc?.addEventListener("paste", onPaste);
+    return () => {
+      window.removeEventListener("paste", onPaste);
+      doc?.removeEventListener("paste", onPaste);
+    };
+  }, [readMetrics, getDoc, iframeReadyTick]);
 
   /* ------------------------------------------------- drop an image from a panel */
 
@@ -1192,12 +1297,13 @@ export function SlideCanvas({
     if (!dragItem) return;
     let moved = false;
 
-    const drop = (point: { x: number; y: number } | null, m: SlideMetrics) => {
-      if (!point) return;
-      const el = insertSnippet(m.doc, dragItem.html, point, m.slideW, m.slideH, {
-        width: dragItem.width,
-        height: dragItem.height,
-      });
+    const drop = async (point: { x: number; y: number } | null, m: SlideMetrics) => {
+      if (!point || !latest.current.enabled) return;
+      const size = dragItem.previewUrl
+        ? await measureImage(dragItem.previewUrl, dragItem.width, m.slideH)
+        : dragItem;
+      if (!latest.current.enabled || getDoc() !== m.doc) return;
+      const el = insertSnippet(m.doc, dragItem.html, point, m.slideW, m.slideH, size);
       if (el) {
         latest.current.onSelectionChange([el]);
         latest.current.onCommit();
@@ -1207,14 +1313,17 @@ export function SlideCanvas({
     // Armed by a keyboard press on a panel tile: there is no pointer, so no
     // pointerup is ever coming and the item used to sit armed forever —
     // "Insertar" did nothing until you happened to click somewhere else.
-    if (!pointerDownRef.current) {
+    const origin = pointerDownRef.current;
+    if (!origin || !latest.current.enabled) {
       const m = readMetrics();
-      if (m) drop({ x: m.slideW / 2, y: m.slideH / 2 }, m);
-      onDragResolved();
+      if (m) void drop({ x: m.slideW / 2, y: m.slideH / 2 }, m);
+      latest.current.onDragResolved();
       return;
     }
 
     const onMove = (e: PointerEvent) => {
+      if (e.pointerId !== origin.pointerId) return;
+      if (!moved && Math.hypot(e.clientX - origin.clientX, e.clientY - origin.clientY) < DRAG_THRESHOLD) return;
       moved = true;
       const m = readMetrics();
       setGhost({
@@ -1225,12 +1334,18 @@ export function SlideCanvas({
       });
     };
 
+    const cancel = () => {
+      setGhost(null);
+      latest.current.onDragResolved();
+    };
+
     const onUp = (e: PointerEvent) => {
+      if (e.pointerId !== origin.pointerId) return;
       const m = readMetrics();
       if (m) {
         // A plain click drops the image in the middle of the slide. Dragging is
         // the nice path, but it must never be the only one.
-        drop(
+        void drop(
           moved
             ? isInsideSlide(e.clientX, e.clientY, m)
               ? toSlideCoords(e.clientX, e.clientY, m)
@@ -1239,26 +1354,24 @@ export function SlideCanvas({
           m
         );
       }
-      setGhost(null);
-      onDragResolved();
+      cancel();
     };
 
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setGhost(null);
-        onDragResolved();
-      }
+      if (e.key === "Escape") cancel();
     };
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", cancel);
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", cancel);
       window.removeEventListener("keydown", onKey);
     };
-  }, [dragItem, readMetrics, onDragResolved]);
+  }, [dragItem, readMetrics, getDoc]);
 
   /* --------------------------------------------- gestures from the overlay */
 
@@ -1367,7 +1480,7 @@ export function SlideCanvas({
             box={union}
             angle={0}
             multi
-            interactive={enabled}
+            interactive={enabled && !editingText}
             locked={items.every((i) => i.locked)}
             onBodyPointerDown={(e) => overlayGesture(e, "move")}
             onHandlePointerDown={(handle, e) => overlayGesture(e, "resize", handle)}
@@ -1378,7 +1491,7 @@ export function SlideCanvas({
               box={items[0].box}
               angle={items[0].angle}
               locked={items[0].locked}
-              interactive={enabled}
+              interactive={enabled && !editingText}
               onBodyPointerDown={(e) => overlayGesture(e, "move")}
               onHandlePointerDown={(handle, e) => overlayGesture(e, "resize", handle)}
               onRotatePointerDown={(e) => overlayGesture(e, "rotate")}

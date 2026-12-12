@@ -32,6 +32,7 @@ import { CSS } from "@dnd-kit/utilities";
 import {
   elementChildren,
   getSlideRoot,
+  isEditableLayer,
   isHidden,
   isLocked,
   isGroup,
@@ -124,7 +125,7 @@ export function LayersPanel({
     const to = sortableIds.indexOf(String(over.id));
     if (from === -1 || to === -1) return;
     const el = nodes.find((n) => n.id === active.id)?.el;
-    if (!el) return;
+    if (!enabled || !el || !isEditableLayer(el)) return;
     // The list is top-first and the DOM is bottom-first, so the drop index
     // has to be mirrored before it means anything to the document.
     moveLayerTo(el, sortableIds.length - 1 - to);
@@ -132,23 +133,24 @@ export function LayersPanel({
   };
 
   const toggle = (node: LayerNode, action: "lock" | "hide") => {
+    if (!enabled) return;
     if (action === "lock") {
-      const next = !isLocked(node.el);
-      setLocked(node.el, next);
-      if (next) onSelectionChange(selection.filter((s) => s !== node.el));
+      setLocked(node.el, !isLocked(node.el));
     } else {
-      const next = !isHidden(node.el);
-      setHidden(node.el, next);
-      if (next) onSelectionChange(selection.filter((s) => s !== node.el));
+      setHidden(node.el, !isHidden(node.el));
+    }
+    if (selection.some((el) => !isEditableLayer(el))) {
+      onSelectionChange(selection.filter(isEditableLayer));
     }
     onCommit();
   };
 
   const rename = (node: LayerNode, name: string) => {
+    setRenaming(null);
+    if (!enabled || !isEditableLayer(node.el)) return;
     const trimmed = name.trim();
     if (trimmed) node.el.setAttribute(OC_NAME, trimmed);
     else node.el.removeAttribute(OC_NAME);
-    setRenaming(null);
     onCommit();
   };
 
@@ -242,8 +244,9 @@ function LayerRow({
   onRename: (name: string) => void;
   onToggle: (action: "lock" | "hide") => void;
 }) {
+  const editable = enabled && isEditableLayer(node.el);
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
-    useSortable({ id: node.id, disabled: !node.sortable || !enabled });
+    useSortable({ id: node.id, disabled: !node.sortable || !editable });
   const t = useT();
 
   const kind = elementKind(node.el);
@@ -311,7 +314,7 @@ function LayerRow({
           )}
         />
 
-        {renaming ? (
+        {renaming && editable ? (
           <input
             autoFocus
             defaultValue={label}
@@ -328,11 +331,12 @@ function LayerRow({
         ) : (
           <button
             type="button"
+            disabled={!editable}
             onClick={(e) => onSelect(e.shiftKey || e.metaKey || e.ctrlKey)}
             onDoubleClick={onStartRename}
             title={t("{label} — double-click to rename", { label })}
             className={cn(
-              "oc-focus min-w-0 flex-1 cursor-pointer truncate rounded-sm px-1 py-0.5 text-left text-label",
+              "oc-focus min-w-0 flex-1 cursor-pointer truncate rounded-sm px-1 py-0.5 text-left text-label disabled:cursor-not-allowed",
               selected ? "font-medium text-foreground" : "text-foreground"
             )}
           >
@@ -344,6 +348,7 @@ function LayerRow({
             control that does not exist. Dimmed until it matters. */}
         <IconButton
           label={hidden ? t("Show {label}", { label }) : t("Hide {label}", { label })}
+          disabled={!enabled}
           size="sm"
           onClick={() => onToggle("hide")}
           className={cn(
@@ -359,6 +364,7 @@ function LayerRow({
         </IconButton>
         <IconButton
           label={locked ? t("Unlock {label}", { label }) : t("Lock {label}", { label })}
+          disabled={!enabled}
           size="sm"
           onClick={() => onToggle("lock")}
           className={cn(

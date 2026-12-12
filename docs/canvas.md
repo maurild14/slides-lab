@@ -22,9 +22,14 @@ Consequences you have to design around:
   layers panel lists the slide root's children in stacking order, read live.
 - There is **no edit mode.** The slide is always editable.
 - `contenteditable` is set from the parent realm and stripped again on the way
-  out — and on save, so an interrupted session cannot persist it.
+  out. Escape, blur or a press on a panel finishes one text-edit gesture.
+  Save removes actual editor attributes from an inert template, leaving
+  matching words in slide copy untouched.
 - Pointer events fire in the iframe's realm. Anything the parent must hear about
-  needs pointer capture (see *Insertion* below).
+  needs pointer capture (see *Insertion* below). When a browser blocks even
+  parent-installed listeners in the sandbox, as WebKit can, a transparent
+  parent surface uses `elementFromPoint` on the slide and a plain-text editing
+  field mirrors changes. Generated HTML always stays in the sandbox.
 
 ## Geometry
 
@@ -42,6 +47,8 @@ It owns rotation (`getRotation`/`setRotation` parse and write the `rotate()` in
 the transform), resize **under rotation**, bounding boxes, align/distribute,
 zoom-about-cursor, snapping against sibling boxes, and the slide DOM contract
 (groups, locks, layer order, paste).
+Ungrouping rotates each child's centre around the group centre and adds the
+group's angle to the child's own rotation.
 
 ## Gestures
 
@@ -60,6 +67,11 @@ the keyboard, so the three can never disagree: `duplicate`, `copy`, `cut`,
 `paste`, `copyStyle`, `pasteStyle`, `remove`, `align`, `distribute`, `order`,
 `toggleLock`, `group`, `ungroup`, `selectAll`, `nudge`, plus the capability flags
 the UI disables itself with (`canGroup`, `canDistribute`, `hasClipboard`…).
+
+Locked and hidden layers, including their descendants, are excluded from
+editing, marquee selection and Select all. The Layers panel keeps the unlock
+and show buttons available. Dialogs, menus and text inputs own their keyboard
+and paste events. Buttons retain normal Tab and Space behavior.
 
 **"Copiar estilo" carries the look and nothing else.** `STYLE_COPY_PROPS`
 excludes `left`, `top`, `width`, `height`, `transform` and `z-index`, and every
@@ -94,6 +106,9 @@ Insertion goes through **one channel**: a panel hands `SlideCanvas` a
 (drops it centred) and a drag (drops it under the cursor). Images are just a
 payload with a `previewUrl`. Both routes stay live on purpose — making the drag
 the only way in is exactly what "no anda" means to someone on a trackpad.
+Movement under four screen pixels still counts as a click. Image insertion
+measures the natural ratio before placement and fits tall images to the slide.
+Asynchronous insertions recheck the active document and generation lock.
 
 **Every insert affordance arms the drag through `armInsert()`**
 (`rail/panel-kit.tsx`), which calls `setPointerCapture`. Without it the drag dies
@@ -140,6 +155,10 @@ preview in the panel: non-destructive, and the export inlines it untouched.
 `src/lib/slide-batch.ts` rewrites a slide's stored HTML without opening it
 (browser-only, uses `DOMParser`).
 
+The live and batch paths share `getSlideRoot` and `elementChildren`. Metadata
+such as a leading stylesheet is skipped. An SVG is one layer, with its own
+dimensions read from CSS or the SVG width and height attributes.
+
 - **"Aplicar a todas" deliberately skips the active slide**: it already has the
   change on screen, and re-sending it would reload its iframe and drop the
   selection.
@@ -156,5 +175,5 @@ clearing, and flip vs rotation. New geometry or history logic goes in there.
 
 With one dev or production server running, `node scripts/check-editor.mjs`
 checks selected/unselected text editing, the move, resize and rotate gestures,
-and Layers during and after agent writes
+panel keys, layer locks, and Layers during and after simulated agent writes
 in Puppeteer. It creates and removes its own carousel through the API.

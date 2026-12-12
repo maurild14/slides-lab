@@ -8,6 +8,7 @@ import {
   duplicateElements,
   getSlideRoot,
   groupElements,
+  isEditableLayer,
   isGroup,
   isLocked,
   pasteHtml,
@@ -99,7 +100,7 @@ export function useCanvasCommands({
   }, [iframeRef]);
 
   const editable = useMemo(
-    () => (enabled ? selection.filter((el) => el.isConnected && !isLocked(el)) : []),
+    () => (enabled ? selection.filter(isEditableLayer) : []),
     [selection, enabled]
   );
 
@@ -212,14 +213,14 @@ export function useCanvasCommands({
   const locked = selection.length > 0 && selection.every(isLocked);
 
   const toggleLock = useCallback(() => {
-    if (selection.length === 0) return;
+    if (!enabled || selection.length === 0) return;
     const next = !selection.every(isLocked);
     for (const el of selection) setLocked(el, next);
     // A locked element cannot be selected from the canvas, so holding on to it
     // would leave a frame the user can no longer dismiss by clicking away.
     if (next) onSelectionChange([]);
     onCommit();
-  }, [selection, onSelectionChange, onCommit]);
+  }, [enabled, selection, onSelectionChange, onCommit]);
 
   const group = useCallback(() => {
     if (editable.length < 2) return;

@@ -79,10 +79,10 @@ export function isInsideSlide(
  * that is a convention of the generator, not a guarantee — fall back to body.
  */
 export function getSlideRoot(doc: Document): HTMLElement {
-  const first = Array.from(doc.body.children).find(
-    (el): el is HTMLElement => el instanceof (doc.defaultView?.HTMLElement ?? HTMLElement)
-  );
-  return first ?? doc.body;
+  const children = elementChildren(doc.body);
+  return children.length === 1 && children[0].matches("div,main,section,article")
+    ? children[0]
+    : doc.body;
 }
 
 /** True for elements that can be freely positioned (and so, dragged). */
@@ -153,8 +153,12 @@ export function insertSnippet(
   node.style.position = "absolute";
   node.style.zIndex = String(nextZIndex(root));
 
-  const width = node.offsetWidth || fallback?.width || slideW * DROP_WIDTH_RATIO;
-  const height = node.offsetHeight || fallback?.height || width;
+  if (node.localName === "img" && fallback) node.style.width = `${fallback.width}px`;
+  const box = readBox(node);
+  const width = box.width || fallback?.width || slideW * DROP_WIDTH_RATIO;
+  const height = node.localName === "img" && fallback
+    ? fallback.height
+    : box.height || fallback?.height || width;
 
   applyBox(node, {
     left: clamp(center.x - width / 2, 0, Math.max(0, slideW - width)),
@@ -163,24 +167,43 @@ export function insertSnippet(
   return node;
 }
 
+/** Preserve the aspect ratio and fit even tall portraits inside the slide. */
+export function fitImage(width: number, slideH: number, naturalWidth: number, naturalHeight: number) {
+  if (!naturalWidth || !naturalHeight) return { width, height: width };
+  const ratio = naturalWidth / naturalHeight;
+  const fitted = Math.min(width, Math.floor(slideH * ratio));
+  return { width: fitted, height: fitted / ratio };
+}
+
+export async function measureImage(url: string, width: number, slideH: number) {
+  const img = new Image();
+  img.src = url;
+  try {
+    await img.decode();
+  } catch {
+    // Keep the preset's square fallback if the browser cannot decode the file.
+  }
+  return fitImage(width, slideH, img.naturalWidth, img.naturalHeight);
+}
+
 /** Insert an image as a floating layer and return it. */
 export function insertFloatingImage(
   doc: Document,
   url: string,
   center: { x: number; y: number },
   slideW: number,
-  slideH: number
+  slideH: number,
+  size: { width: number; height: number }
 ): HTMLImageElement {
-  const width = Math.round(slideW * DROP_WIDTH_RATIO);
   // Height stays auto so the natural aspect ratio survives; the transform
   // overlay writes an explicit height only once the user resizes.
   const img = insertSnippet(
     doc,
-    `<img src="${url}" alt="" style="width:${width}px;height:auto">`,
+    `<img src="${url}" alt="" style="width:${size.width}px;height:auto">`,
     center,
     slideW,
     slideH,
-    { width, height: width }
+    size
   ) as HTMLImageElement;
   return img;
 }
@@ -188,8 +211,7 @@ export function insertFloatingImage(
 export function nextZIndex(root: HTMLElement): number {
   const win = root.ownerDocument.defaultView;
   let max = 0;
-  for (const child of Array.from(root.children)) {
-    if (!(child instanceof (win?.HTMLElement ?? HTMLElement))) continue;
+  for (const child of elementChildren(root)) {
     const z = Number.parseInt(
       (child as HTMLElement).style.zIndex ||
         win?.getComputedStyle(child as HTMLElement).zIndex ||
@@ -209,12 +231,8 @@ export function clamp(value: number, min: number, max: number): number {
 export function siblingBoxes(el: HTMLElement): Box[] {
   const parent = el.parentElement;
   if (!parent) return [];
-  const win = el.ownerDocument.defaultView;
-  return Array.from(parent.children)
-    .filter(
-      (c): c is HTMLElement =>
-        c !== el && c instanceof (win?.HTMLElement ?? HTMLElement)
-    )
+  return elementChildren(parent)
+    .filter((c) => c !== el)
     .map(readBox)
     .filter((b) => b.width > 0 && b.height > 0);
 }
@@ -595,14 +613,15 @@ export const OC_LOCK = "data-oc-lock";
 /** Marks a container that behaves as a single element. */
 export const OC_GROUP = "data-oc-group";
 
-function isElementNode(node: Node | null): node is HTMLElement {
+export function isElementNode(node: Node | null): node is HTMLElement {
   // ELEMENT_NODE === 1. Never `instanceof HTMLElement`: iframe nodes come from
   // another JS realm and would fail the check.
   return !!node && node.nodeType === 1 && typeof (node as HTMLElement).style !== "undefined";
 }
 
 export function elementChildren(el: HTMLElement): HTMLElement[] {
-  return Array.from(el.children).filter(isElementNode);
+  return Array.from(el.children).filter(isElementNode)
+    .filter((child) => !child.matches("style,script,link,meta,title,template,noscript"));
 }
 
 export function isLocked(el: HTMLElement): boolean {
@@ -619,6 +638,11 @@ export const OC_HIDDEN = "data-oc-hidden";
 
 export function isHidden(el: HTMLElement): boolean {
   return el.hasAttribute(OC_HIDDEN);
+}
+
+/** A group lock or visibility toggle also applies to every nested layer. */
+export function isEditableLayer(el: HTMLElement): boolean {
+  return el.isConnected && !el.closest(`[${OC_LOCK}], [${OC_HIDDEN}]`);
 }
 
 /**
@@ -654,19 +678,17 @@ export function resolveTarget(
   const hit = (el.closest?.("svg") as HTMLElement | null) ?? el;
   let node: HTMLElement | null = hit;
   let group: HTMLElement | null = null;
-  let locked = false;
+  if (!isEditableLayer(hit)) return null;
   while (node && node !== root) {
-    if (isLocked(node)) locked = true;
     if (isGroup(node)) group = node;
     node = node.parentElement;
   }
-  if (locked) return null;
   return group ?? hit;
 }
 
 /** Every element on the slide a marquee or "select all" can reach. */
 export function selectableElements(root: HTMLElement): HTMLElement[] {
-  return elementChildren(root).filter((el) => !isLocked(el));
+  return elementChildren(root).filter(isEditableLayer);
 }
 
 function px(n: number): string {
@@ -711,23 +733,30 @@ export function groupElements(els: HTMLElement[]): HTMLElement | null {
   return group;
 }
 
-/**
- * ponytail: children are put back at their laid-out offsets, so a group that
- * was rotated before ungrouping leaves its members axis-aligned at their
- * pre-rotation spots. Baking the group rotation into each child needs a full
- * corner transform per member; add it if rotated groups get common.
- */
+/** Rotate the member's centre around the group centre before reparenting. */
+export function ungroupPosition(frame: Box, box: Box, angle: number) {
+  const dx = (frame.width - box.width) / 2;
+  const dy = (frame.height - box.height) / 2;
+  const offset = rotateVec(box.left - dx, box.top - dy, angle);
+  return {
+    left: round2(frame.left + dx + offset.x),
+    top: round2(frame.top + dy + offset.y),
+  };
+}
+
 export function ungroupElement(group: HTMLElement): HTMLElement[] {
   const parent = group.parentElement;
   if (!parent) return [];
   const frame = readBox(group);
+  const angle = getRotation(group);
   const released: HTMLElement[] = [];
   for (const child of elementChildren(group)) {
-    const box = readBox(child);
+    const position = ungroupPosition(frame, readBox(child), angle);
     parent.insertBefore(child, group);
     child.style.position = "absolute";
-    child.style.left = px(box.left + frame.left);
-    child.style.top = px(box.top + frame.top);
+    child.style.left = `${position.left}px`;
+    child.style.top = `${position.top}px`;
+    if (angle) setRotation(child, getRotation(child) + angle);
     released.push(child);
   }
   group.remove();
