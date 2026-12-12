@@ -1,4 +1,4 @@
-import { readDataSafe, writeData } from "./data";
+import { ABORT_WRITE, mutateData, readDataSafe } from "./data";
 import { generateId, now } from "./utils";
 import type { Template, TemplatesData } from "@/types/template";
 import type { Carousel } from "@/types/carousel";
@@ -7,10 +7,6 @@ const FILE = "templates.json";
 
 async function load(): Promise<TemplatesData> {
   return readDataSafe<TemplatesData>(FILE, { templates: [] });
-}
-
-async function save(data: TemplatesData): Promise<void> {
-  await writeData(FILE, data);
 }
 
 export async function listTemplates(): Promise<Template[]> {
@@ -28,7 +24,6 @@ export async function saveAsTemplate(
   name?: string,
   description?: string
 ): Promise<Template> {
-  const data = await load();
   const template: Template = {
     id: generateId(),
     name: name || carousel.name,
@@ -43,16 +38,18 @@ export async function saveAsTemplate(
     tags: carousel.tags,
     createdAt: now(),
   };
-  data.templates.push(template);
-  await save(data);
+  await mutateData<TemplatesData, void>(FILE, { templates: [] }, (data) => {
+    data.templates.push(template);
+  });
   return template;
 }
 
 export async function deleteTemplate(id: string): Promise<boolean> {
-  const data = await load();
-  const idx = data.templates.findIndex((t) => t.id === id);
-  if (idx === -1) return false;
-  data.templates.splice(idx, 1);
-  await save(data);
-  return true;
+  const deleted = await mutateData<TemplatesData, boolean>(FILE, { templates: [] }, (data) => {
+    const idx = data.templates.findIndex((t) => t.id === id);
+    if (idx === -1) return ABORT_WRITE;
+    data.templates.splice(idx, 1);
+    return true;
+  });
+  return deleted === true;
 }

@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { getTemplate } from "@/lib/templates";
-import { createCarousel, addSlide } from "@/lib/carousels";
+import { createCarousel } from "@/lib/carousels";
+import { isAspectRatio } from "@/lib/carousel-validation";
+import { MAX_SLIDES } from "@/types/carousel";
 
 export async function POST(
   _request: Request,
@@ -12,16 +14,16 @@ export async function POST(
     return NextResponse.json({ error: "Template not found" }, { status: 404 });
   }
 
-  // Create new carousel from template
+  if (!isAspectRatio(template.aspectRatio) || !Array.isArray(template.slides) ||
+      template.slides.length > MAX_SLIDES ||
+      template.slides.some(slide => typeof slide?.html !== "string")) {
+    return NextResponse.json({ error: "Invalid template" }, { status: 400 });
+  }
   const carousel = await createCarousel(
     `${template.name} (from template)`,
-    template.aspectRatio
+    template.aspectRatio,
+    template.slides
   );
-
-  // Copy all slides
-  for (const slide of template.slides) {
-    await addSlide(carousel.id, slide.html, slide.notes);
-  }
 
   return NextResponse.json(carousel, { status: 201 });
 }

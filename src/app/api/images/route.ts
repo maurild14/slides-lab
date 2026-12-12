@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import fs from "fs/promises";
 import path from "path";
+import { uploadNames } from "@/lib/upload-names";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -11,12 +12,13 @@ const LIMIT = 24;
 
 /**
  * Recent images available to drop onto a slide.
- * ponytail: the filesystem is the index — no JSON registry. Add one if you ever
- * want the prompt that produced each image kept alongside it.
+ * The filesystem supplies the list, including generated and legacy images
+ * for which no original upload name is available.
  */
 export async function GET() {
   try {
     const entries = await fs.readdir(UPLOAD_DIR, { withFileTypes: true });
+    const names = await uploadNames().catch(() => null);
     const files = entries.filter(
       (e) => e.isFile() && IMAGE_EXT.has(path.extname(e.name).toLowerCase())
     );
@@ -24,7 +26,9 @@ export async function GET() {
     const withTime = await Promise.all(
       files.map(async (e) => {
         const stat = await fs.stat(path.join(UPLOAD_DIR, e.name));
-        return { url: `/uploads/${e.name}`, name: e.name, mtime: stat.mtimeMs };
+        const original = names?.[e.name];
+        const name = typeof original === "string" ? original : e.name;
+        return { url: `/uploads/${e.name}`, name, mtime: stat.mtimeMs };
       })
     );
 

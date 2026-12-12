@@ -18,6 +18,9 @@ export async function POST(
       );
     }
 
+    if (notes !== undefined && typeof notes !== "string") {
+      return NextResponse.json({ error: "Notes must be a string" }, { status: 400 });
+    }
     const slide = await addSlide(id, html, notes);
     if (!slide) {
       return NextResponse.json(
@@ -47,7 +50,7 @@ export async function PUT(
     const body = await request.json();
     const { slideIds } = body as { slideIds?: string[] };
 
-    if (!Array.isArray(slideIds)) {
+    if (!Array.isArray(slideIds) || !slideIds.every(id => typeof id === "string")) {
       return NextResponse.json(
         { error: "slideIds array is required" },
         { status: 400 }

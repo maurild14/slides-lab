@@ -11,6 +11,7 @@ data/                     git-ignored, created by `npm run setup`
 ├── brand.json            one BrandConfig
 ├── templates.json        carousel snapshots
 ├── style-presets.json    design rules the agent is told to follow
+├── upload-names.json     generated filename to original image name
 ├── exports/              generated files
 └── .font-cache/          base64 @font-face CSS, keyed by family
 public/uploads/           uploaded and generated images; also git-ignored
@@ -45,6 +46,11 @@ one slide respects the carousel's choices instead of improvising a second style.
 `chatMessages` lives next to the slides it produced, so switching tabs or
 reloading does not lose the conversation.
 
+`readableCarousel` in `src/lib/carousel-validation.ts` keeps valid messages,
+references and versions when older files contain malformed entries. It also
+supplies safe values for invalid names, ratios, captions, hashtags, tags and notes.
+Reading a carousel leaves the file untouched.
+
 ## The one storage rule
 
 Every mutation goes through `src/lib/data.ts`. Never `fs.writeFile` a file under
@@ -68,19 +74,26 @@ await mutateData<CarouselsData, Slide>(FILE, EMPTY, (data) => {
   error anywhere.
 - **Writes are atomic**: write `file.tmp`, then `rename`. A crash mid-write
   leaves the previous file intact rather than a truncated one.
-- **The fallback is only for a missing file (`ENOENT`).** A file that does not
-  parse is copied to `<name>.corrupt-<timestamp>` and the error is thrown with
-  nothing written — it used to take the fallback, and the write replaced every
-  carousel with an empty list.
+- **The fallback is only for a missing file (`ENOENT`).** A parse error makes
+  reads fail. On a mutation the server also copies the invalid file to
+  `<name>.corrupt-<timestamp>` and leaves the original untouched.
 - **`async-mutex` is not reentrant.** The locking wrappers must never call each
   other; `readRaw`/`writeRaw` hold no lock and do the actual IO.
 - **`ABORT_WRITE`** is how you say "nothing changed" or "not found" — it returns
   `null` to the caller without touching the disk.
 
+All route bundles in the same process share one mutex per filename. Reads
+also hold the lock because an open file can block a rename on Windows. Brand
+patches, template and preset changes, and upload names all use the same
+read-modify-write operation. Use a single server process per data directory.
+
 ## Version history
 
-`updateSlide` pushes the previous HTML onto `slide.previousVersions` whenever the
-HTML actually changed, capped at `MAX_VERSIONS` (oldest shifted off).
+`updateSlide` and `reflowCarousel` push the previous HTML onto
+`slide.previousVersions` whenever the HTML changes, capped at `MAX_VERSIONS`
+(oldest shifted off). Both check the caller's expected HTML under the lock
+when provided. A reflow also checks the initial ratio and all ordered slide
+IDs before changing anything. It writes slides and ratio together.
 `POST .../undo` pops one back.
 
 This is the **cross-session safety net**, not the editor's undo. The editor keeps
@@ -110,3 +123,6 @@ as `.png` — the PNG export inlines that path and silently drops anything else.
 reference can be written; see [export.md](export.md) for why that matters.
 The browser reads `/uploads/…` through a filesystem route at request time, so
 images and fonts created after `next build` also work under `npm start`.
+The gallery lists files on disk and looks up original image names in
+`upload-names.json`. Original names are display labels only. Generated names
+determine the public URLs and storage paths.

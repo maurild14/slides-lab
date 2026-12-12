@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
-import { writeFile, mkdir } from "fs/promises";
+import { writeFile, mkdir, unlink } from "fs/promises";
 import path from "path";
 import sharp from "sharp";
 import { generateId } from "@/lib/utils";
+import { saveUploadName } from "@/lib/upload-names";
 
 const UPLOAD_DIR = path.resolve(process.cwd(), "public/uploads");
 const MAX_FILE_SIZE = 20 * 1024 * 1024; // 20MB
@@ -107,18 +108,27 @@ export async function POST(request: Request) {
       });
     }
 
-    // Process image through Sharp: strip EXIF, enforce sRGB, convert to PNG.
+    // Apply the EXIF orientation before resizing and stripping the metadata.
     // The cap is 1080x1920 (the tallest slide) rather than a 1080 square, so a
     // full-bleed 4:5 or 9:16 image survives at native size instead of being
     // shrunk to fit inside 1080x1080.
     const processed = await sharp(Buffer.from(arrayBuffer))
+      .autoOrient()
       .resize(1080, 1920, { fit: "inside", withoutEnlargement: true })
       .toColorspace("srgb")
       .png()
       .toBuffer();
 
     const filename = `${id}.png`;
-    await writeFile(path.join(UPLOAD_DIR, filename), processed);
+    const imagePath = path.join(UPLOAD_DIR, filename);
+    await writeFile(imagePath, processed, { flag: "wx" });
+    try {
+      await saveUploadName(filename, file.name);
+    } catch (error) {
+      // Keep a failed upload out of the gallery when the user retries it.
+      await unlink(imagePath);
+      throw error;
+    }
 
     return NextResponse.json({
       id,

@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import { getCarousel, updateCarousel, deleteCarousel } from "@/lib/carousels";
+import { isAspectRatio, isChatHistory } from "@/lib/carousel-validation";
 import type { Carousel } from "@/types/carousel";
 import {
   either,
-  isObjectArray,
   isString,
   isStringArray,
   oneOf,
@@ -14,10 +14,10 @@ import {
 // timestamps have their own routes or are server-owned.
 const EDITABLE = {
   name: isString,
-  aspectRatio: oneOf("1:1", "4:5", "9:16"),
+  aspectRatio: isAspectRatio,
   tags: isStringArray,
   chatSessionId: either(isString, oneOf(null)),
-  chatMessages: isObjectArray,
+  chatMessages: isChatHistory,
   caption: isString,
   hashtags: isStringArray,
   designPlan: isString,
@@ -42,9 +42,10 @@ export async function PUT(
   const { id } = await params;
   try {
     const updates = pickFields<Carousel>(await request.json(), EDITABLE);
-    if (!updates) {
+    if (!updates || (updates.name !== undefined && !updates.name.trim())) {
       return NextResponse.json({ error: "Invalid fields" }, { status: 400 });
     }
+    if (updates.name !== undefined) updates.name = updates.name.trim();
     const updated = await updateCarousel(id, updates);
     if (!updated) {
       return NextResponse.json({ error: "Not found" }, { status: 404 });

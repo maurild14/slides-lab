@@ -3,7 +3,10 @@ import path from "path";
 import { Mutex } from "async-mutex";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
-const mutexes = new Map<string, Mutex>();
+// Next can load the same library through several route bundles. All handlers
+// in this process must share a lock for a given JSON file.
+const shared = globalThis as typeof globalThis & { slidesLabLocks?: Map<string, Mutex> };
+const mutexes = (shared.slidesLabLocks ??= new Map<string, Mutex>());
 
 function getMutex(filename: string): Mutex {
   let mutex = mutexes.get(filename);
@@ -51,7 +54,9 @@ async function writeRaw<T>(filename: string, data: T): Promise<void> {
 }
 
 export async function readData<T>(filename: string): Promise<T> {
-  return readRaw<T>(filename);
+  // Windows can reject rename with EPERM while a GET still has the old
+  // file open. A read must release its handle before the next write.
+  return getMutex(filename).runExclusive(() => readRaw<T>(filename));
 }
 
 export async function writeData<T>(filename: string, data: T): Promise<void> {
@@ -61,8 +66,9 @@ export async function writeData<T>(filename: string, data: T): Promise<void> {
 export async function readDataSafe<T>(filename: string, fallback: T): Promise<T> {
   try {
     return await readData<T>(filename);
-  } catch {
-    return fallback;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return fallback;
+    throw err;
   }
 }
 

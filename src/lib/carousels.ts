@@ -1,5 +1,6 @@
 import { readDataSafe, mutateData, ABORT_WRITE } from "./data";
 import { generateId, now } from "./utils";
+import { readableCarousel, readableSlide, versions, type Reflow } from "./carousel-validation";
 import type { Carousel, CarouselsData, Slide, AspectRatio, ReferenceImage } from "@/types/carousel";
 import { MAX_SLIDES, MAX_VERSIONS, MAX_CHAT_MESSAGES } from "@/types/carousel";
 
@@ -23,23 +24,28 @@ function mutate<R>(
 
 export async function listCarousels(): Promise<Carousel[]> {
   const data = await load();
-  return data.carousels.filter((c) => !c.isTemplate);
+  return data.carousels.filter((c) => !c.isTemplate).map(readableCarousel);
 }
 
 export async function getCarousel(id: string): Promise<Carousel | null> {
   const data = await load();
-  return data.carousels.find((c) => c.id === id) ?? null;
+  const carousel = data.carousels.find((c) => c.id === id);
+  return carousel ? readableCarousel(carousel) : null;
 }
 
 export async function createCarousel(
   name: string,
-  aspectRatio: AspectRatio
+  aspectRatio: AspectRatio,
+  initialSlides: Pick<Slide, "html" | "notes">[] = []
 ): Promise<Carousel> {
   const carousel: Carousel = {
     id: generateId(),
     name,
     aspectRatio,
-    slides: [],
+    slides: initialSlides.map(({ html, notes }, order) => ({
+      id: generateId(), html, notes: typeof notes === "string" ? notes : "", order,
+      previousVersions: [],
+    })),
     referenceImages: [],
     chatSessionId: null,
     isTemplate: false,
@@ -49,7 +55,6 @@ export async function createCarousel(
   };
   await mutate((data) => {
     data.carousels.push(carousel);
-    return carousel;
   });
   return carousel;
 }
@@ -82,14 +87,15 @@ export async function updateCarousel(
         }
       : updates;
     Object.assign(carousel, patch, { updatedAt: now() });
-    return carousel;
+    return readableCarousel(carousel);
   });
 }
 
 export async function duplicateCarousel(id: string): Promise<Carousel | null> {
   return mutate((data) => {
-    const source = data.carousels.find((c) => c.id === id);
-    if (!source) return ABORT_WRITE;
+    const stored = data.carousels.find((c) => c.id === id);
+    if (!stored) return ABORT_WRITE;
+    const source = readableCarousel(stored);
 
     const duplicate: Carousel = {
       ...source,
@@ -147,10 +153,19 @@ export async function addSlide(
   });
 }
 
+export class EditConflict extends Error {}
+
+function replaceHtml(slide: Slide, html: string) {
+  if (slide.html === html) return;
+  slide.previousVersions = [...versions(slide), slide.html].slice(-MAX_VERSIONS);
+  slide.html = html;
+}
+
 export async function updateSlide(
   carouselId: string,
   slideId: string,
-  updates: Partial<Pick<Slide, "html" | "notes">>
+  updates: Partial<Pick<Slide, "html" | "notes">>,
+  expectedHtml?: string
 ): Promise<Slide | null> {
   return mutate((data) => {
     const carousel = data.carousels.find((c) => c.id === carouselId);
@@ -158,17 +173,33 @@ export async function updateSlide(
     const slide = carousel.slides.find((s) => s.id === slideId);
     if (!slide) return ABORT_WRITE;
 
-    // Save current HTML to version history before overwriting
-    if (updates.html && updates.html !== slide.html) {
-      slide.previousVersions.push(slide.html);
-      if (slide.previousVersions.length > MAX_VERSIONS) {
-        slide.previousVersions.shift();
-      }
+    if (expectedHtml !== undefined && expectedHtml !== slide.html) {
+      throw new EditConflict("The slide changed since it was loaded.");
     }
-
-    Object.assign(slide, updates);
+    if (updates.html !== undefined) replaceHtml(slide, updates.html);
+    if (updates.notes !== undefined) slide.notes = updates.notes;
     carousel.updatedAt = now();
-    return slide;
+    return readableSlide(slide);
+  });
+}
+
+// Validate the whole snapshot under the lock before replacing any HTML. A tab
+// that has missed a new slide cannot leave the deck with two canvas sizes.
+export async function reflowCarousel(id: string, change: Reflow): Promise<Carousel | null> {
+  return mutate((data) => {
+    const carousel = data.carousels.find(c => c.id === id);
+    if (!carousel) return ABORT_WRITE;
+    if (carousel.aspectRatio !== change.from ||
+        carousel.slides.length !== change.slides.length ||
+        carousel.slides.some((slide, i) =>
+          slide.id !== change.slides[i].id || slide.html !== change.slides[i].expectedHtml
+        )) {
+      throw new EditConflict("The carousel changed since it was loaded.");
+    }
+    carousel.slides.forEach((slide, i) => replaceHtml(slide, change.slides[i].html));
+    carousel.aspectRatio = change.aspectRatio;
+    carousel.updatedAt = now();
+    return readableCarousel(carousel);
   });
 }
 
@@ -184,7 +215,7 @@ export async function duplicateSlide(
     if (idx === -1) return ABORT_WRITE;
 
     const copy: Slide = {
-      ...carousel.slides[idx],
+      ...readableSlide(carousel.slides[idx]),
       id: generateId(),
       previousVersions: [],
     };
@@ -226,14 +257,19 @@ export async function reorderSlides(
     const carousel = data.carousels.find((c) => c.id === carouselId);
     if (!carousel) return ABORT_WRITE;
 
+    if (slideIds.length > MAX_SLIDES ||
+        slideIds.length !== carousel.slides.length ||
+        new Set(slideIds).size !== slideIds.length) {
+      return ABORT_WRITE;
+    }
     const slideMap = new Map(carousel.slides.map((s) => [s.id, s]));
     const reordered: Slide[] = [];
     for (const id of slideIds) {
       const slide = slideMap.get(id);
       if (!slide) return ABORT_WRITE;
-      slide.order = reordered.length;
       reordered.push(slide);
     }
+    reordered.forEach((slide, i) => { slide.order = i; });
     carousel.slides = reordered;
     carousel.updatedAt = now();
     return true;
@@ -249,11 +285,12 @@ export async function undoSlide(
     const carousel = data.carousels.find((c) => c.id === carouselId);
     if (!carousel) return ABORT_WRITE;
     const slide = carousel.slides.find((s) => s.id === slideId);
-    if (!slide || slide.previousVersions.length === 0) return ABORT_WRITE;
-
+    if (!slide) return ABORT_WRITE;
+    slide.previousVersions = versions(slide);
+    if (slide.previousVersions.length === 0) return ABORT_WRITE;
     slide.html = slide.previousVersions.pop()!;
     carousel.updatedAt = now();
-    return slide;
+    return readableSlide(slide);
   });
 }
 

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { updateSlide, deleteSlide } from "@/lib/carousels";
+import { EditConflict, updateSlide, deleteSlide } from "@/lib/carousels";
 import { auditForCarousel } from "@/lib/slide-audit";
 import { isString, pickFields } from "@/lib/pick-fields";
 import type { Slide } from "@/types/carousel";
@@ -11,11 +11,15 @@ export async function PUT(
   const { id, slideId } = await params;
   try {
     // `previousVersions`, `order` and `id` are server-owned.
-    const updates = pickFields<Slide>(await request.json(), { html: isString, notes: isString });
-    if (!updates) {
+    const fields = pickFields<Slide & { expectedHtml: string }>(
+      await request.json().catch(() => null),
+      { html: isString, notes: isString, expectedHtml: isString }
+    );
+    if (!fields) {
       return NextResponse.json({ error: "Invalid fields" }, { status: 400 });
     }
-    const slide = await updateSlide(id, slideId, updates);
+    const { expectedHtml, ...updates } = fields;
+    const slide = await updateSlide(id, slideId, updates, expectedHtml);
     if (!slide) {
       return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
@@ -28,8 +32,11 @@ export async function PUT(
         ? await auditForCarousel(id, slide)
         : {};
     return NextResponse.json({ ...slide, ...audit });
-  } catch {
-    return NextResponse.json({ error: "Invalid request" }, { status: 400 });
+  } catch (error) {
+    if (error instanceof EditConflict) {
+      return NextResponse.json({ error: error.message }, { status: 409 });
+    }
+    return NextResponse.json({ error: "Could not save slide" }, { status: 500 });
   }
 }
 
