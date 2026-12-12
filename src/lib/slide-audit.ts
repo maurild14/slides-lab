@@ -34,14 +34,17 @@ const AUDIT_PNG_SCALE = 2 / 3;
 function collectBoxes(): MeasuredBox[] {
   // The prompt asks for one root div holding every element as a direct child,
   // but a slide written before that rule (or by hand) can put them on body.
-  const kids = Array.from(document.body.children);
+  const visible = (el: Element) => !el.matches("style, link, script, template, meta, [hidden], [data-oc-hidden]") &&
+    getComputedStyle(el).display !== "none";
+  const kids = Array.from(document.body.children).filter(visible);
   const root =
     kids.length === 1 && kids[0].children.length > 0 ? kids[0] : document.body;
 
-  return Array.from(root.children).map((el) => {
+  return Array.from(root.children).filter(visible).map((el) => {
     const r = el.getBoundingClientRect();
     const s = getComputedStyle(el);
     const painted =
+      el.matches("img, svg, video, canvas") ||
       s.backgroundColor !== "rgba(0, 0, 0, 0)" ||
       s.backgroundImage !== "none" ||
       parseFloat(s.borderTopWidth) > 0;

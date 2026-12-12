@@ -31,6 +31,7 @@ interface SlideFilmstripProps {
   onDeleteSlide?: (slideId: string) => void;
   onDuplicateSlide?: (slideId: string) => void;
   onUndoSlide?: (slideId: string) => void;
+  onAddBlank: () => void;
   onAddSlideRequest?: () => void;
   onReorderSlides?: (slideIds: string[]) => void;
   isGenerating?: boolean;
@@ -96,14 +97,14 @@ function SortableSlideThumb({
         rootRef.current = el;
       }}
       style={style}
-      className={cn("oc-enter-pop relative group shrink-0", isDragging && "!opacity-50")}
+      className={cn("oc-enter-pop relative group flex min-w-28 shrink-0 flex-col items-center gap-1", isDragging && "!opacity-50")}
     >
       {/* Drag handle */}
       <div
         {...attributes}
         {...listeners}
         aria-label={t("Reorder slide {n}", { n: index + 1 })}
-        className="absolute -left-1.5 top-1/2 z-10 flex h-8 w-4 -translate-y-1/2 cursor-grab items-center justify-center rounded text-muted-foreground opacity-60 transition-opacity hover:opacity-100 focus-visible:opacity-100 active:cursor-grabbing"
+        className="absolute left-0 top-9 z-10 flex h-8 w-4 -translate-y-1/2 cursor-grab items-center justify-center rounded text-muted-foreground opacity-60 transition-opacity hover:opacity-100 focus-visible:opacity-100 active:cursor-grabbing"
       >
         <GripVertical className="h-4 w-4" aria-hidden />
       </div>
@@ -136,7 +137,7 @@ function SortableSlideThumb({
 
       {/* Always present, never hover-only: an action you cannot see is an
           action that does not exist. Hover and focus only raise the contrast. */}
-      <div className="absolute -right-1.5 -top-1.5 flex gap-1.5 opacity-70 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+      <div className="flex h-8 items-center gap-1 opacity-70 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
         {onDuplicate && (
           <Button
             variant="outline"
@@ -185,7 +186,7 @@ function SortableSlideThumb({
       </div>
 
       {/* Slide number */}
-      <div className="absolute bottom-1 left-1 text-micro font-bold text-white bg-black/60 rounded px-1 py-0.5 leading-none">
+      <div className="pointer-events-none absolute top-1 left-1 text-micro font-bold text-white bg-black/60 rounded px-1 py-0.5 leading-none">
         {index + 1}
       </div>
     </div>
@@ -200,6 +201,7 @@ export function SlideFilmstrip({
   onDeleteSlide,
   onDuplicateSlide,
   onUndoSlide,
+  onAddBlank,
   onAddSlideRequest,
   onReorderSlides,
   isGenerating,
@@ -207,7 +209,7 @@ export function SlideFilmstrip({
 }: SlideFilmstripProps) {
   const t = useT();
   const { width: slideW, height: slideH } = DIMENSIONS[aspectRatio];
-  const thumbHeight = 80;
+  const thumbHeight = 68;
   const thumbWidth = Math.round(thumbHeight * (slideW / slideH));
 
   const sensors = useSensors(
@@ -231,19 +233,11 @@ export function SlideFilmstrip({
 
     onReorderSlides?.(newSlides.map((s) => s.id));
 
-    // Update active index to follow the selected slide
-    if (activeIndex === oldIndex) {
-      onActiveChange(newIndex);
-    } else if (activeIndex > oldIndex && activeIndex <= newIndex) {
-      onActiveChange(activeIndex - 1);
-    } else if (activeIndex < oldIndex && activeIndex >= newIndex) {
-      onActiveChange(activeIndex + 1);
-    }
   };
 
   return (
     <div className="border-t border-border bg-surface shrink-0">
-      <div className="h-28 flex items-center gap-3 px-4 overflow-x-auto">
+      <div className="h-32 flex items-center gap-3 px-4 overflow-x-auto">
         <DndContext
           sensors={sensors}
           collisionDetection={closestCenter}
@@ -289,6 +283,12 @@ export function SlideFilmstrip({
         )}
 
         {slides.length < MAX_SLIDES && !isGenerating && (
+          <Button variant="outline" size="icon" className="shrink-0" onClick={onAddBlank}
+            aria-label={t("Add a blank slide")} title={t("Add a blank slide")}>
+            <Plus className="h-5 w-5" aria-hidden />
+          </Button>
+        )}
+        {slides.length < MAX_SLIDES && !isGenerating && onAddSlideRequest && (
           <button
             onClick={onAddSlideRequest}
             className="shrink-0 rounded-lg border-2 border-dashed border-border flex items-center justify-center hover:border-muted-foreground/50 hover:bg-muted/50 transition-colors cursor-pointer"
@@ -296,7 +296,7 @@ export function SlideFilmstrip({
             aria-label={t("Add a slide with the AI")}
             title={t("Add a slide with the AI")}
           >
-            <Plus className="h-5 w-5 text-muted-foreground" aria-hidden />
+            <Sparkles className="h-5 w-5 text-muted-foreground" aria-hidden />
           </button>
         )}
       </div>

@@ -75,7 +75,7 @@ export function AspectRatioSelector({
               style={{ width: ratio.icon.w, height: ratio.icon.h }}
             />
             <span>{ratio.value}</span>
-            <span className="sr-only">{ratio.label}</span>
+            <span className="sr-only">{t(ratio.label)}</span>
           </label>
         );
       })}

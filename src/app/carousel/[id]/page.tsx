@@ -3,7 +3,7 @@
 import { useEffect, useState, useCallback, useRef, useMemo, use } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Trash2, Grid3X3, Bookmark, Maximize2 } from "lucide-react";
+import { Trash2, Grid3X3, Bookmark, Maximize2, Layers, X } from "lucide-react";
 import { TopBar } from "@/components/layout/TopBar";
 import { Button, IconButton } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -23,13 +23,13 @@ import { CanvasToolbar } from "@/components/editor/CanvasToolbar";
 import { ContextToolbar } from "@/components/editor/ContextToolbar";
 import { useCanvasCommands } from "@/components/editor/canvas-commands";
 import { useSlideEditor } from "@/components/editor/use-slide-editor";
-import { clampZoom, getSlideRoot, zoomPanAt } from "@/lib/canvas-utils";
+import { clampZoom, getSlideRoot, zoomPanAt, isEditableLayer, insertSnippet, measureImage } from "@/lib/canvas-utils";
 import {
   appendElementToHtml,
   applyBackgroundToHtml,
   reflowSlideHtml,
 } from "@/lib/slide-batch";
-import { stripInspectorAttrs } from "@/lib/inspector-utils";
+import { rgbToHex, stripInspectorAttrs } from "@/lib/inspector-utils";
 import { cn } from "@/lib/utils";
 import { useT } from "@/components/locale-provider";
 import type { DragPayload } from "@/lib/slide-elements";
@@ -72,7 +72,18 @@ export default function CarouselEditorPage({ params }: PageProps) {
   const { id } = use(params);
   const router = useRouter();
   const t = useT();
-  const [carousel, setCarousel] = useState<Carousel | null>(null);
+  const [carousel, setCarouselState] = useState<Carousel | null>(null);
+  const carouselRef = useRef<Carousel | null>(null);
+  const readSeq = useRef(0);
+  const setCarousel = useCallback((data: Carousel) => {
+    carouselRef.current = data;
+    setCarouselState(data);
+  }, []);
+  const [loadError, setLoadError] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [templateRevision, setTemplateRevision] = useState(0);
+  const [enginesReady, setEnginesReady] = useState(false);
+  const [showProperties, setShowProperties] = useState(false);
   const [notFound, setNotFound] = useState(false);
   const [activeSlide, setActiveSlide] = useState(0);
   const [engines, setEngines] = useState<EngineStatus[]>(OPTIMISTIC_ENGINES);
@@ -129,12 +140,23 @@ export default function CarouselEditorPage({ params }: PageProps) {
   const clearSelection = useCallback(() => setSelection([]), []);
 
   const openAdvanced = useCallback(
-    (section: string) =>
-      setAdvanced((prev) => ({ section, n: (prev?.n ?? 0) + 1 })),
+    (section: string) => {
+      setShowProperties(true);
+      setAdvanced((prev) => ({ section, n: (prev?.n ?? 0) + 1 }));
+    },
     []
   );
 
+  const onSaved = useCallback((saved: Slide) => {
+    const current = carouselRef.current;
+    if (!current) return;
+    readSeq.current++;
+    setCarousel({ ...current, slides: current.slides.map(s => s.id === saved.id ? saved : s) });
+    if (genBaseRef.current) genBaseRef.current[saved.id] = saved.html;
+  }, [setCarousel]);
+
   const editor = useSlideEditor({
+    onSaved,
     carouselId: id,
     slides: carousel?.slides ?? [],
     activeSlide,
@@ -142,15 +164,13 @@ export default function CarouselEditorPage({ params }: PageProps) {
     onRestore: clearSelection,
   });
 
-  // One object identity per render is enough; the children only read from it.
-  const slides = useMemo<Slide[]>(
-    () =>
-      (carousel?.slides ?? []).map((s) => {
-        const html = editor.htmlFor(s);
-        return html === s.html ? s : { ...s, html };
-      }),
-    [carousel?.slides, editor]
+  const { dropLocal, hasPending, flush, savedSlides } = editor;
+  const slides = (carousel?.slides ?? []).map((slide, index) =>
+    index === activeSlide && editor.previewHtml !== undefined
+      ? { ...slide, html: editor.previewHtml }
+      : slide
   );
+  const editableSelection = slideLocked ? [] : selection.filter(isEditableLayer);
 
   const commands = useCanvasCommands({
     iframeRef,
@@ -163,97 +183,106 @@ export default function CarouselEditorPage({ params }: PageProps) {
 
   /* ------------------------------------------------------------- loading */
 
-  /**
-   * `focusSlideId` overrides the "follow the newest slide" rule below. That
-   * rule exists for the agent appending slides; a duplicate lands in the
-   * middle and has to be followed by id, not by position.
-   */
-  const fetchCarousel = useCallback(async (focusSlideId?: string) => {
+  const syncCarousel = useCallback((data: Carousel, focusSlideId?: string) => {
+    const previous = carouselRef.current;
+    const base = genBaseRef.current;
+    if (base) {
+      setGeneratingIds(data.slides.filter(s => base[s.id] !== s.html).map(s => s.id));
+    }
+    const changed = previous?.slides.filter(old =>
+      previous.aspectRatio !== data.aspectRatio ||
+      !data.slides.some(s => s.id === old.id && s.html === old.html)
+    ) ?? [];
+    dropLocal(changed.map(s => s.id));
+    if (!data.slides.length) {
+      iframeRef.current = null;
+      setSlideDocument(null);
+      setSelection([]);
+      setShowFullscreen(false);
+    }
+    setActiveSlide(index => {
+      const target = focusSlideId ?? previous?.slides[index]?.id;
+      if (!focusSlideId && base && previous && data.slides.length > previous.slides.length) {
+        return data.slides.length - 1;
+      }
+      const next = data.slides.findIndex(s => s.id === target);
+      return next >= 0 ? next : Math.max(0, Math.min(index, data.slides.length - 1));
+    });
+    setCarousel(data);
+    setLoadError(false);
+  }, [dropLocal, setCarousel]);
+
+  const fetchCarousel = useCallback(async function refresh(focusSlideId?: string): Promise<void> {
+    const seq = ++readSeq.current;
     try {
       const res = await fetch(`/api/carousels/${id}`);
+      if (seq !== readSeq.current) return;
       if (res.status === 404) {
         setNotFound(true);
         return;
       }
-      if (!res.ok) return;
+      if (!res.ok) throw new Error();
       const data: Carousel = await res.json();
-
-      // While the agent runs, work out which slides it actually touched: those
-      // get locked and reloaded, the rest stay editable.
-      const base = genBaseRef.current;
-      let touched: string[] = [];
-      if (base) {
-        touched = data.slides
-          .filter((s) => base[s.id] === undefined || base[s.id] !== s.html)
-          .map((s) => s.id);
-        if (touched.length > 0) {
-          // Same list every poll while the agent works on one slide; keeping
-          // the old array avoids a re-render on each tick.
-          setGeneratingIds((prev) =>
-            prev.length === touched.length && prev.every((v, i) => v === touched[i])
-              ? prev
-              : touched
-          );
-        }
-      }
-
-      setCarousel((prev) => {
-        const focused = focusSlideId
-          ? data.slides.findIndex((s) => s.id === focusSlideId)
-          : -1;
-        // If new slides arrived during generation, follow the agent to the
-        // newest one; otherwise just keep the index in range.
-        if (focused !== -1) {
-          setActiveSlide(focused);
-        } else if (prev && data.slides.length > prev.slides.length) {
-          setActiveSlide(data.slides.length - 1);
-        } else {
-          setActiveSlide((idx) =>
-            data.slides.length === 0 ? 0 : Math.min(idx, data.slides.length - 1)
-          );
-        }
-        return data;
-      });
-      // Release pins only after the carousel holds the agent's new HTML.
-      editor.dropLocal(touched);
+      if (seq !== readSeq.current) return;
+      // A poll must never replace a draft, including one still being typed.
+      if (hasPending()) await flush();
+      if (seq === readSeq.current) syncCarousel(data, focusSlideId);
+      else if (focusSlideId) await refresh(focusSlideId);
     } catch {
-      // ignore network errors
+      if (seq === readSeq.current) setLoadError(true);
     }
-  }, [id, editor]);
+  }, [id, hasPending, flush, syncCarousel]);
 
   useEffect(() => {
+    let cancelled = false;
     const load = async () => {
+      // Strict Mode can replace this effect before its first request starts.
+      await Promise.resolve();
+      if (cancelled) return;
       await fetchCarousel();
+      if (cancelled) return;
       try {
         const res = await fetch("/api/chat/check");
+        if (!res.ok) throw new Error();
         const data: { engines?: EngineStatus[] } = await res.json();
-        if (data.engines?.length) setEngines(data.engines);
+        if (data.engines) setEngines(data.engines);
       } catch {
-        // keep the optimistic list; the chat request will surface the truth
+        // If the check is unavailable the request can still report a CLI error.
+      } finally {
+        setEnginesReady(true);
       }
       try {
         setBrand(withBrandDefaults(await (await fetch("/api/brand")).json()));
       } catch {
-        // the defaults are a usable palette on their own
+        // The defaults are a usable palette on their own.
       }
     };
-    load();
-    // Deliberately once: fetchCarousel changes identity on every editor render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
-
-  // Poll for carousel updates while the AI is writing slides.
-  const fetchRef = useRef(fetchCarousel);
-  useEffect(() => {
-    fetchRef.current = fetchCarousel;
+    void load();
+    return () => { cancelled = true; };
   }, [fetchCarousel]);
+
   useEffect(() => {
     if (!isGenerating) return;
-    const interval = setInterval(() => fetchRef.current(), 500);
+    const interval = setInterval(() => {
+      if (!hasPending()) void fetchCarousel();
+    }, 500);
     return () => clearInterval(interval);
-  }, [isGenerating]);
+  }, [isGenerating, fetchCarousel, hasPending]);
 
   /* ---------------------------------------------------------- zoom & pan */
+
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width: 767px)");
+    const collapse = () => {
+      if (narrow.matches) {
+        setRailTab(null);
+        setShowProperties(false);
+      }
+    };
+    collapse();
+    narrow.addEventListener("change", collapse);
+    return () => narrow.removeEventListener("change", collapse);
+  }, []);
 
   const onFitScale = useCallback((value: number) => {
     fitRef.current = value;
@@ -316,39 +345,65 @@ export default function CarouselEditorPage({ params }: PageProps) {
 
   /* ----------------------------------------------------------- mutations */
 
-  const changeSlide = useCallback(
-    async (index: number) => {
-      if (index === activeSlide) return;
-      // The edit-mode toggle used to be the moment work reached the server.
-      // Changing slide is now one of the explicit replacements.
-      await editor.flush();
-      setActiveSlide(index);
-    },
-    [activeSlide, editor]
-  );
+  const ready = useCallback(async () => {
+    try {
+      await flush();
+      return true;
+    } catch {
+      setShowFullscreen(false);
+      return false;
+    }
+  }, [flush]);
 
-  const setAspectRatio = useCallback(
-    async (ratio: AspectRatio) => {
-      const res = await fetch(`/api/carousels/${id}`, {
-        method: "PUT",
+  const mutate = useCallback(async (url: string, method: string, body?: unknown) => {
+    setActionError(null);
+    try {
+      const res = await fetch(url, {
+        method,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ aspectRatio: ratio }),
+        body: body === undefined ? undefined : JSON.stringify(body),
       });
-      if (res.ok) setCarousel(await res.json());
-    },
-    [id]
-  );
+      if (res.ok) return res;
+      if (res.status === 409) {
+        setActionError(t("The carousel changed elsewhere. Reload it before trying again."));
+        return null;
+      }
+    } catch {
+      // HTTP errors and interrupted connections both leave the action pending.
+    }
+    setActionError(t("Couldn't complete this action. Try again."));
+    return null;
+  }, [t]);
 
-  const handleAspectChange = async (ratio: AspectRatio) => {
+  const changeSlide = useCallback(async (index: number) => {
+    if (index === activeSlide || !(await ready())) return;
+    setActiveSlide(index);
+  }, [activeSlide, ready]);
+
+  // Commit the entire set against the same version. A failed comparison or
+  // write leaves the original dimensions and every slide intact.
+  const batch = useCallback(async (aspectRatio: AspectRatio, transform: (s: Slide) => string) => {
+    if (!carousel || !(await ready())) return;
+    const slides = savedSlides().map(s => ({ id: s.id, expectedHtml: s.html, html: transform(s) }));
+    const res = await mutate(`/api/carousels/${id}/reflow`, "PUT", {
+      from: carousel.aspectRatio, aspectRatio, slides,
+    });
+    if (!res) return;
+    const updated: Carousel = await res.json();
+    readSeq.current++;
+    if (hasPending()) {
+      setActionError(t("The carousel changed elsewhere. Reload it before trying again."));
+      return;
+    }
+    syncCarousel(updated);
+  }, [carousel, id, ready, savedSlides, mutate, syncCarousel, hasPending, t]);
+
+  const handleAspectChange = (ratio: AspectRatio) => {
     if (!carousel || ratio === carousel.aspectRatio) return;
-    await editor.flush();
-
     const from = DIMENSIONS[carousel.aspectRatio];
     const to = DIMENSIONS[ratio];
     const current = carousel.slides;
 
-    // Changing the number used to be the whole operation, which left every
-    // slide's content sitting where it was on a canvas of another shape.
     setConfirmState({
       open: true,
       title: t("Switch the carousel to {ratio}?", { ratio }),
@@ -358,29 +413,34 @@ export default function CarouselEditorPage({ params }: PageProps) {
       // The dialog defaults to destructive, so it has to say otherwise.
       variant: "default",
       secondaryLabel: t("Only change the canvas"),
-      onSecondary: () => {
-        setAspectRatio(ratio);
-      },
-      onConfirm: async () => {
-        for (const slide of current) {
-          const html = editor.htmlFor(slide);
-          await fetch(`/api/carousels/${id}/slides/${slide.id}`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ html: reflowSlideHtml(html, from, to) }),
-          });
-        }
-        // Order matters: `dropLocal` releases the pin that keeps the iframe
-        // from reloading, and the render that follows takes whatever html the
-        // carousel state holds *at that moment*. Dropping first re-pins the
-        // pre-reflow document, and the next autosave writes it back over the
-        // slide we just rescaled.
-        await setAspectRatio(ratio);
-        editor.dropLocal(current.map((s) => s.id));
-        setIframeReadyTick((n) => n + 1);
-      },
+      onSecondary: () => void batch(ratio, s => s.html),
+      onConfirm: () => void batch(ratio, s => reflowSlideHtml(s.html, from, to)),
     });
   };
+
+  const creating = useRef(false);
+  const addBlank = useCallback(async (item?: DragPayload, content?: string, background = "#ffffff") => {
+    if (creating.current || isGenerating) return;
+    creating.current = true;
+    try {
+      if (!(await ready())) return;
+      const { width, height } = dimensions;
+      const doc = new DOMParser().parseFromString("<div></div>", "text/html");
+      const root = getSlideRoot(doc);
+      root.style.cssText = `position:relative;width:${width}px;height:${height}px;overflow:hidden`;
+      root.style.background = background;
+      if (item) {
+        const size = item.previewUrl ? await measureImage(item.previewUrl, item.width, height) : item;
+        insertSnippet(doc, item.html, { x: width / 2, y: height / 2 }, width, height, size);
+      }
+      const res = await mutate(`/api/carousels/${id}/slides?audit=0`, "POST", {
+        html: content ?? doc.body.innerHTML,
+      });
+      if (res) await fetchCarousel((await res.json()).id);
+    } finally {
+      creating.current = false;
+    }
+  }, [dimensions, id, ready, mutate, fetchCarousel, isGenerating]);
 
   const handleDeleteSlide = (slideId: string) => {
     if (!carousel) return;
@@ -390,43 +450,24 @@ export default function CarouselEditorPage({ params }: PageProps) {
       title: t("Delete slide {n}?", { n: index + 1 }),
       description: t("This can't be undone from here."),
       onConfirm: async () => {
-        const res = await fetch(`/api/carousels/${id}/slides/${slideId}`, {
-          method: "DELETE",
-        });
-        if (res.ok) await fetchCarousel();
+        if (!(await ready())) return;
+        const res = await mutate(`/api/carousels/${id}/slides/${slideId}`, "DELETE");
+        if (res) await fetchCarousel();
       },
     });
   };
 
-  const handleDuplicateSlide = useCallback(
-    async (slideId: string) => {
-      await editor.flush();
-      const res = await fetch(`/api/carousels/${id}/slides/${slideId}/duplicate`, {
-        method: "POST",
-      });
-      if (!res.ok) return;
-      const copy: { id?: string } = await res.json();
-      // Land on the copy: duplicating is almost always the first half of
-      // "and now change this one".
-      await fetchCarousel(copy.id);
-    },
-    [id, editor, fetchCarousel]
-  );
+  const handleDuplicateSlide = async (slideId: string) => {
+    if (!(await ready())) return;
+    const res = await mutate(`/api/carousels/${id}/slides/${slideId}/duplicate`, "POST");
+    if (res) await fetchCarousel((await res.json()).id);
+  };
 
-  const handleUndoSlide = useCallback(
-    async (slideId: string) => {
-      setSelection([]);
-      const res = await fetch(`/api/carousels/${id}/slides/${slideId}/undo`, {
-        method: "POST",
-      });
-      if (res.ok) {
-        await fetchCarousel();
-        editor.dropLocal([slideId]);
-        setIframeReadyTick((n) => n + 1);
-      }
-    },
-    [id, fetchCarousel, editor]
-  );
+  const handleUndoSlide = async (slideId: string) => {
+    if (!(await ready())) return;
+    const res = await mutate(`/api/carousels/${id}/slides/${slideId}/undo`, "POST");
+    if (res) await fetchCarousel();
+  };
 
   const handleDeleteCarousel = useCallback(() => {
     if (!carousel) return;
@@ -435,11 +476,12 @@ export default function CarouselEditorPage({ params }: PageProps) {
       title: t("Delete “{name}”?", { name: carousel.name }),
       description: t("The carousel and all its slides are deleted, for good."),
       onConfirm: async () => {
-        const res = await fetch(`/api/carousels/${id}`, { method: "DELETE" });
-        if (res.ok) router.push("/");
+        if (!(await ready())) return;
+        const res = await mutate(`/api/carousels/${id}`, "DELETE");
+        if (res) router.push("/");
       },
     });
-  }, [carousel, id, router, t]);
+  }, [carousel, id, router, t, ready, mutate]);
 
   /* --------------------------------------------- writing into the slide */
 
@@ -457,6 +499,7 @@ export default function CarouselEditorPage({ params }: PageProps) {
       if (selection.length === 0 || slideLocked) return;
       const prop = property.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
       for (const el of selection) {
+        if (!isEditableLayer(el)) continue;
         el.style.setProperty(prop, value);
         // A colour alone draws nothing on an element with no border: picking
         // "Borde" in the brand panel and then a swatch looked like a dead
@@ -478,6 +521,7 @@ export default function CarouselEditorPage({ params }: PageProps) {
 
   const replaceSlideHtml = useCallback(
     (html: string) => {
+      if (!activeSlideId) return void addBlank(undefined, html);
       const doc = slideDoc();
       if (!doc?.body || slideLocked) return;
       setSelection([]);
@@ -485,24 +529,25 @@ export default function CarouselEditorPage({ params }: PageProps) {
       setIframeReadyTick((n) => n + 1);
       editor.commit();
     },
-    [slideDoc, slideLocked, editor]
+    [slideDoc, slideLocked, editor, activeSlideId, addBlank]
   );
 
   const setSlideBackground = useCallback(
     (css: string) => {
+      if (!activeSlideId) return void addBlank(undefined, undefined, css);
       const doc = slideDoc();
       if (!doc?.body || slideLocked) return;
       getSlideRoot(doc).style.background = css;
       editor.commit();
     },
-    [slideDoc, slideLocked, editor]
+    [slideDoc, slideLocked, editor, activeSlideId, addBlank]
   );
 
   const replaceImage = useCallback(
     (url: string) => {
       const el = selection.length === 1 ? selection[0] : null;
       if (!el || el.tagName.toLowerCase() !== "img" || slideLocked) return;
-      (el as HTMLImageElement).src = url;
+      if (isEditableLayer(el)) el.setAttribute("src", url);
       editor.commit();
     },
     [selection, slideLocked, editor]
@@ -513,34 +558,19 @@ export default function CarouselEditorPage({ params }: PageProps) {
   const slideBackground = useMemo(() => {
     void editor.mutationTick;
     void iframeReadyTick;
-    const doc = slideDoc();
-    if (!doc?.body) return "";
-    const root = getSlideRoot(doc);
-    return root.style.backgroundColor || root.style.background || "";
-  }, [slideDoc, editor.mutationTick, iframeReadyTick]);
+    if (!slideDocument?.body) return "";
+    const style = getSlideRoot(slideDocument).style;
+    if (style.backgroundImage && !["initial", "none"].includes(style.backgroundImage)) {
+      return style.background || style.backgroundImage;
+    }
+    const color = style.backgroundColor;
+    return /^rgb\(/.test(color) ? rgbToHex(color) : color;
+  }, [slideDocument, editor.mutationTick, iframeReadyTick]);
 
-  /* ------------------------------------------- applying across the carousel */
-
-  /**
-   * Rewrite every *other* slide. The active one already has the change on
-   * screen; re-sending it would only reload its iframe and drop the selection.
-   */
-  const applyToOtherSlides = useCallback(
-    async (transform: (html: string) => string) => {
-      await editor.flush();
-      const others = slides.filter((s) => s.id !== activeSlideId);
-      for (const slide of others) {
-        await fetch(`/api/carousels/${id}/slides/${slide.id}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ html: transform(slide.html) }),
-        });
-      }
-      await fetchCarousel();
-      editor.dropLocal(others.map((s) => s.id));
-    },
-    [editor, slides, activeSlideId, id, fetchCarousel]
-  );
+  const applyToOtherSlides = useCallback((transform: (html: string) => string) => {
+    if (!carousel || isGenerating) return;
+    return batch(carousel.aspectRatio, s => s.id === activeSlideId ? s.html : transform(s.html));
+  }, [carousel, isGenerating, batch, activeSlideId]);
 
   const otherCount = (carousel?.slides.length ?? 1) - 1;
 
@@ -591,16 +621,9 @@ export default function CarouselEditorPage({ params }: PageProps) {
 
   const saveBrand = useCallback(async (input: BrandConfig) => {
     const next = withBrandDefaults(input);
-    setBrand(next);
-    await fetch("/api/brand", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(next),
-    }).catch(() => {
-      // the panel already shows the new value; a failed write retries on the
-      // next change rather than reverting under the user
-    });
-  }, []);
+    const res = await mutate("/api/brand", "PUT", next);
+    if (res) setBrand(next);
+  }, [mutate]);
 
   /* ------------------------------------------------------ AI integration */
 
@@ -608,36 +631,30 @@ export default function CarouselEditorPage({ params }: PageProps) {
     // Hand the agent a slide that already contains the manual edits, so its
     // rewrite builds on them instead of racing them.
     await editor.flush();
-    genBaseRef.current = Object.fromEntries(
-      (carousel?.slides ?? []).map((s) => [s.id, s.html])
-    );
-  }, [editor, carousel?.slides]);
+    genBaseRef.current = Object.fromEntries(savedSlides().map(s => [s.id, s.html]));
+  }, [editor, savedSlides]);
 
   const handleStreamStart = useCallback(() => {
     setIsGenerating(true);
     setSelection([]);
   }, []);
 
-  const handleStreamEnd = useCallback(() => {
+  const handleStreamEnd = useCallback(async () => {
     setIsGenerating(false);
-    genBaseRef.current = null;
-    setGeneratingIds([]);
-    setIframeReadyTick((n) => n + 1);
-    fetchRef.current();
-  }, []);
+    const base = genBaseRef.current;
+    await fetchCarousel();
+    if (genBaseRef.current === base) {
+      genBaseRef.current = null;
+      setGeneratingIds([]);
+    }
+  }, [fetchCarousel]);
 
-  const handleReorderSlides = useCallback(
-    async (slideIds: string[]) => {
-      await editor.flush();
-      await fetch(`/api/carousels/${id}/slides`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ slideIds }),
-      });
-      await fetchCarousel();
-    },
-    [id, fetchCarousel, editor]
-  );
+  const handleReorderSlides = async (slideIds: string[]) => {
+    if (!(await ready())) return;
+    await mutate(`/api/carousels/${id}/slides`, "PUT", { slideIds });
+    // A rejected order can mean another tab added a slide. Refresh either way.
+    await fetchCarousel();
+  };
 
   const handleAddSlideRequest = useCallback(() => {
     setRailTab("ai");
@@ -673,6 +690,16 @@ export default function CarouselEditorPage({ params }: PageProps) {
     );
   }
 
+  if (loadError && !carousel) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3">
+        <p role="alert">{t("Couldn't load this carousel.")}</p>
+        <Button onClick={() => void fetchCarousel()}>{t("Retry")}</Button>
+        <Link href="/">{t("Back to home")}</Link>
+      </div>
+    );
+  }
+
   if (!carousel) {
     return (
       <div className="flex h-full items-center justify-center">
@@ -687,15 +714,29 @@ export default function CarouselEditorPage({ params }: PageProps) {
         title={carousel.name}
         showBack
         editable
+        onBack={async () => {
+          if (await ready()) router.push("/");
+        }}
         onTitleChange={async (name) => {
-          const res = await fetch(`/api/carousels/${id}`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ name }),
-          });
-          if (res.ok) setCarousel(await res.json());
+          const res = await mutate(`/api/carousels/${id}`, "PUT", { name });
+          const current = carouselRef.current;
+          if (res && current) setCarousel({ ...current, name });
         }}
       />
+      {(editor.saveError || actionError || loadError) && (
+        <div role="alert" className="flex shrink-0 items-center gap-3 bg-surface px-4 py-1 text-label text-destructive">
+          <span>{editor.saveError || actionError || t("Couldn't load this carousel.")}</span>
+          {editor.saveError || !actionError ? (
+            <Button size="sm" variant="outline" onClick={() => editor.saveError ? void ready() : void fetchCarousel()}>
+              {t("Retry")}
+            </Button>
+          ) : (
+            <IconButton label={t("Close")} size="sm" onClick={() => setActionError(null)}>
+              <X className="h-4 w-4" aria-hidden />
+            </IconButton>
+          )}
+        </div>
+      )}
 
       <FullscreenPreview
         open={showFullscreen}
@@ -703,7 +744,7 @@ export default function CarouselEditorPage({ params }: PageProps) {
         slides={slides}
         aspectRatio={carousel.aspectRatio}
         activeIndex={activeSlide}
-        onActiveChange={setActiveSlide}
+        onActiveChange={changeSlide}
       />
 
       <ConfirmDialog
@@ -730,7 +771,7 @@ export default function CarouselEditorPage({ params }: PageProps) {
         initialBrand={brand}
       />
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="editor-workspace relative flex min-h-0 flex-1 overflow-hidden">
         <ToolRail
           active={railTab}
           onActiveChange={setRailTab}
@@ -739,8 +780,13 @@ export default function CarouselEditorPage({ params }: PageProps) {
           onEditBrand={() => setShowBrandSetup(true)}
           aspectRatio={carousel.aspectRatio}
           canGenerate={canGenerateImages}
-          selection={selection}
-          onInsert={setDragItem}
+          selection={editableSelection}
+          onInsert={(item) => {
+            if (slideLocked) return;
+            if (!activeSlideId) void addBlank(item);
+            else setDragItem(item);
+            if (window.matchMedia("(max-width: 767px)").matches) setRailTab(null);
+          }}
           onUpload={uploadImage}
           onApplyStyle={applyStyle}
           onReplaceSlide={replaceSlideHtml}
@@ -749,6 +795,11 @@ export default function CarouselEditorPage({ params }: PageProps) {
           background={slideBackground}
           carouselId={id}
           engines={engines}
+          enginesReady={enginesReady}
+          initialMessages={carousel.chatMessages}
+          activeSlideId={activeSlideId}
+          onReferencesChange={() => void fetchCarousel()}
+          templateRevision={templateRevision}
           referenceImages={carousel.referenceImages || []}
           onBeforeSend={handleBeforeSend}
           onStreamStart={handleStreamStart}
@@ -758,95 +809,100 @@ export default function CarouselEditorPage({ params }: PageProps) {
         />
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          {/* Canvas chrome. 44px with 4px of vertical padding, not 40px flush:
-              the row scrolls horizontally, and a scroll container clips at its
-              padding box — flush, it sheared the focus ring off every control
-              inside it. */}
-          <div className="flex h-11 shrink-0 items-center gap-2 overflow-x-auto border-b border-border bg-surface px-3 py-1">
-            <CanvasToolbar
-              scale={view.zoom ?? fitScale}
-              onZoomTo={zoomTo}
-              onZoomBy={zoomBy}
-              onFit={fitToScreen}
-              canUndo={editor.canUndo}
-              canRedo={editor.canRedo}
-              onUndo={editor.undo}
-              onRedo={editor.redo}
-              saving={editor.saving}
-            />
+          <div className="flex h-11 shrink-0 items-center gap-1 border-b border-border bg-surface pr-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto px-2 py-1">
+              <IconButton
+                className="lg:hidden"
+                label={t("Layers and properties")}
+                active={showProperties}
+                onClick={() => setShowProperties(!showProperties)}
+              >
+                <Layers className="h-4 w-4" aria-hidden />
+              </IconButton>
+              <CanvasToolbar
+                scale={view.zoom ?? fitScale}
+                onZoomTo={zoomTo}
+                onZoomBy={zoomBy}
+                onFit={fitToScreen}
+                canUndo={!slideLocked && editor.canUndo}
+                canRedo={!slideLocked && editor.canRedo}
+                onUndo={editor.undo}
+                onRedo={editor.redo}
+                saving={editor.saving}
+              />
 
-            <div className="ml-auto flex shrink-0 items-center gap-1">
-              <AspectRatioSelector
-                value={carousel.aspectRatio}
-                onChange={handleAspectChange}
-                label={t("Aspect ratio")}
-              />
-              <IconButton
-                label={t("Full-screen view")}
-                size="sm"
-                onClick={() => setShowFullscreen(true)}
-              >
-                <Maximize2 className="h-4 w-4" aria-hidden />
-              </IconButton>
-              <IconButton
-                label={t("Instagram safe zones")}
-                size="sm"
-                active={showSafeZones}
-                onClick={() => setShowSafeZones(!showSafeZones)}
-              >
-                <Grid3X3 className="h-4 w-4" aria-hidden />
-              </IconButton>
-              <IconButton
-                label={t("Save as template")}
-                size="sm"
-                onClick={async () => {
-                  await editor.flush();
-                  const res = await fetch("/api/templates", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ carouselId: carousel.id }),
-                  });
-                  setTemplateStatus(res.ok ? "ok" : "error");
-                  window.setTimeout(() => setTemplateStatus(null), 3000);
-                }}
-              >
-                <Bookmark className="h-4 w-4" aria-hidden />
-              </IconButton>
-              {/* This used to fire and say nothing at all. */}
-              {templateStatus && (
-                <span
-                  role="status"
-                  className={cn(
-                    "shrink-0 text-label",
-                    templateStatus === "ok" ? "text-muted-foreground" : "text-destructive"
-                  )}
+              <div className="ml-auto flex shrink-0 items-center gap-1">
+                <AspectRatioSelector
+                  value={carousel.aspectRatio}
+                  onChange={handleAspectChange}
+                  label={t("Aspect ratio")}
+                />
+                <IconButton
+                  label={t("Full-screen view")}
+                  size="sm"
+                  disabled={!activeSlideId}
+                  onClick={() => setShowFullscreen(true)}
                 >
-                  {templateStatus === "ok"
-                    ? t("Saved as template")
-                    : t("Couldn't save")}
-                </span>
-              )}
-              <IconButton
-                label={t("Delete the carousel")}
-                size="sm"
-                onClick={handleDeleteCarousel}
-                className="hover:text-destructive"
-              >
-                <Trash2 className="h-4 w-4" aria-hidden />
-              </IconButton>
-              <ExportButton
-                carouselId={carousel.id}
-                slideCount={carousel.slides.length}
-                activeSlideId={activeSlideId}
-                activeSlideNumber={activeSlide + 1}
-                onBeforeExport={editor.flush}
-              />
+                  <Maximize2 className="h-4 w-4" aria-hidden />
+                </IconButton>
+                <IconButton
+                  label={t("Instagram safe zones")}
+                  size="sm"
+                  active={showSafeZones}
+                  onClick={() => setShowSafeZones(!showSafeZones)}
+                >
+                  <Grid3X3 className="h-4 w-4" aria-hidden />
+                </IconButton>
+                <IconButton
+                  label={t("Save as template")}
+                  size="sm"
+                  disabled={!activeSlideId}
+                  onClick={async () => {
+                    if (!(await ready())) return;
+                    const res = await mutate("/api/templates", "POST", { carouselId: id });
+                    if (res) setTemplateRevision(n => n + 1);
+                    setTemplateStatus(res ? "ok" : "error");
+                    window.setTimeout(() => setTemplateStatus(null), 3000);
+                  }}
+                >
+                  <Bookmark className="h-4 w-4" aria-hidden />
+                </IconButton>
+                {/* This used to fire and say nothing at all. */}
+                {templateStatus && (
+                  <span
+                    role="status"
+                    className={cn(
+                      "shrink-0 text-label",
+                      templateStatus === "ok" ? "text-muted-foreground" : "text-destructive"
+                    )}
+                  >
+                    {templateStatus === "ok"
+                      ? t("Saved as template")
+                      : t("Couldn't save")}
+                  </span>
+                )}
+                <IconButton
+                  label={t("Delete the carousel")}
+                  size="sm"
+                  onClick={handleDeleteCarousel}
+                  className="hover:text-destructive"
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden />
+                </IconButton>
+              </div>
             </div>
+            <ExportButton
+              carouselId={carousel.id}
+              slideCount={carousel.slides.length}
+              activeSlideId={activeSlideId}
+              activeSlideNumber={activeSlide + 1}
+              onBeforeExport={editor.flush}
+            />
           </div>
 
           <ContextToolbar
-            element={selection.length === 1 ? selection[0] : null}
-            selectionCount={selection.length}
+            element={editableSelection.length === 1 ? editableSelection[0] : null}
+            selectionCount={editableSelection.length}
             tick={iframeReadyTick + editor.mutationTick}
             onMutate={editor.commit}
             commands={commands}
@@ -859,9 +915,12 @@ export default function CarouselEditorPage({ params }: PageProps) {
           />
 
           {/* Canvas + inspector */}
-          <div className="flex min-h-0 min-w-0 flex-1">
+          <div className="relative flex min-h-0 min-w-0 flex-1">
             <CarouselPreview
-              slides={slides}
+              slides={carousel.slides}
+              canvasHtml={editor.canvasHtml}
+              canvasRevision={editor.canvasRevision}
+              onAddBlank={isGenerating ? undefined : () => void addBlank()}
               aspectRatio={carousel.aspectRatio}
               activeIndex={activeSlide}
               onActiveChange={changeSlide}
@@ -880,9 +939,15 @@ export default function CarouselEditorPage({ params }: PageProps) {
               }}
             />
             <aside
-              className="flex w-props shrink-0 flex-col border-l border-border bg-surface"
+              className={cn(
+                "w-props max-w-full shrink-0 flex-col border-l border-border bg-surface lg:flex",
+                showProperties ? "flex max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:z-(--z-chrome)" : "hidden"
+              )}
               aria-label={t("Layers and properties")}
             >
+              <IconButton className="self-end lg:hidden" size="sm" label={t("Close the panel")} onClick={() => setShowProperties(false)}>
+                <X aria-hidden className="h-4 w-4" />
+              </IconButton>
               <div className="flex max-h-[45%] min-h-0 flex-col">
                 <LayersPanel
                   doc={slideDocument}
@@ -895,10 +960,12 @@ export default function CarouselEditorPage({ params }: PageProps) {
               </div>
               <InspectorPanel
                 onClose={clearSelection}
-                selectedElement={selection.length === 1 ? selection[0] : null}
-                selectionCount={selection.length}
+                selectedElement={editableSelection.length === 1 ? editableSelection[0] : null}
+                selectionCount={editableSelection.length}
                 iframeReadyTick={iframeReadyTick + editor.mutationTick}
                 onMutate={editor.commit}
+                canRevert={!slideLocked && !!slides[activeSlide]?.previousVersions?.length}
+                saveError={!!editor.saveError}
                 onUndo={() => activeSlideId && handleUndoSlide(activeSlideId)}
                 focus={advanced}
                 accent={brand.colors.primary}
@@ -949,7 +1016,8 @@ export default function CarouselEditorPage({ params }: PageProps) {
         onDeleteSlide={handleDeleteSlide}
         onDuplicateSlide={handleDuplicateSlide}
         onUndoSlide={handleUndoSlide}
-        onAddSlideRequest={handleAddSlideRequest}
+        onAddBlank={() => void addBlank()}
+        onAddSlideRequest={enginesReady && engines.some(e => e.available) ? handleAddSlideRequest : undefined}
         onReorderSlides={handleReorderSlides}
         isGenerating={isGenerating}
         generatingIds={generatingIds}

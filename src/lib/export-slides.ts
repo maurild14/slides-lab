@@ -4,7 +4,7 @@ import path from "path";
 import sharp from "sharp";
 import { wrapSlideHtml, extractFontFamilies } from "./slide-html";
 import { getInlinedFontCSS } from "./fonts";
-import { findUploadRefs, resolveUploadPath } from "./upload-paths";
+import { findUploadRefs, resolveUploadPath, UPLOAD_REF_RE } from "./upload-paths";
 import type { Slide, AspectRatio } from "@/types/carousel";
 import { DIMENSIONS } from "@/types/carousel";
 
@@ -67,8 +67,9 @@ export async function newSlidePage(br: Browser): Promise<Page> {
 async function inlineImages(html: string): Promise<string> {
   const uploadDir = path.resolve(process.cwd(), "public");
 
-  let result = html;
-  for (const imgPath of findUploadRefs(html)) {
+  const images = new Map<string, string>();
+  for (const ref of findUploadRefs(html)) {
+    const [imgPath] = ref.split(/[?#]/, 1);
     try {
       const fullPath = resolveUploadPath(uploadDir, imgPath);
       if (!fullPath) continue;
@@ -81,17 +82,16 @@ async function inlineImages(html: string): Promise<string> {
             ? "image/jpeg"
             : "image/webp";
       const base64 = buffer.toString("base64");
-      // replaceAll, not replace: the same file used by two elements would
-      // otherwise keep the second reference pointing at a path that no longer
-      // resolves once the document is loaded from memory.
-      result = result.replaceAll(imgPath, `data:${mime};base64,${base64}`);
+      images.set(ref, `data:${mime};base64,${base64}`);
     } catch {
       // Keep the original path. It will not load — the page has no network —
       // and the slide exports without that image instead of failing whole.
     }
   }
 
-  return result;
+  return html.replace(UPLOAD_REF_RE, (match, ref: string) =>
+    match.slice(0, -ref.length) + (images.get(ref) ?? ref)
+  );
 }
 
 export type ExportFormat = "png" | "jpg" | "png-transparent" | "pdf";

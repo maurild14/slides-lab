@@ -16,10 +16,11 @@ import path from "node:path";
  * quotes silently dropped every canvas-edited image from the export: the path
  * stayed relative, resolved against `about:blank`, and never loaded.
  *
- * `&` ends the path so the closing `&quot;` is not swallowed into it.
+ * Match cache-busting suffixes as part of the reference, stopping at a
+ * closing quote (including an HTML-encoded one).
  */
 export const UPLOAD_REF_RE =
-  /(?:src=(?:["']|&quot;|&#39;)|url\((?:["']|&quot;|&#39;)?)(\/uploads\/[^"'\s)&]+)/g;
+  /(?:\bsrc\s*=\s*|url\(\s*)(?:["']|&quot;|&#39;)?(\/uploads\/(?:(?!&quot;|&#39;)[^"'\s)<>])+)/gi;
 
 /** The distinct `/uploads/…` paths `html` refers to, in first-seen order. */
 export function findUploadRefs(html: string): string[] {

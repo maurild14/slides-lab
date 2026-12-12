@@ -133,6 +133,15 @@ preview in the panel: non-destructive, and the export inlines it untouched.
 
 ## Undo and autosave
 
+The active document has two baselines. Its server HTML is the precondition
+for writes. Its normalized DOM at load time determines whether a gesture
+changed anything. Saves drain serially, and navigation, duplication, template
+creation, exports and batch edits await the drain. A rejected save keeps the
+draft visible and blocks navigation. The filmstrip and fullscreen preview use
+the live snapshot. Restoring an older server version replaces the document
+even if that version equals the initial iframe source.
+
+
 - **Undo/redo is in-memory, per slide, one step per finished gesture**
   (`slide-history.ts`, `MAX_HISTORY` = 60). The server's five-version history is
   the cross-session safety net, not this — see [data-model.md](data-model.md).

@@ -3,6 +3,16 @@
  * English text passed to `t()`, `{name}` placeholders included.
  */
 export const es: Record<string, string> = {
+  "The carousel changed elsewhere. Reload it before trying again.": "El carrusel cambió en otra pestaña. Recargalo antes de volver a intentar.",
+  "Couldn't complete this action. Try again.": "No se pudo completar la acción. Volvé a intentar.",
+  "Couldn't load this carousel.": "No se pudo cargar el carrusel.",
+  "Couldn't clear the conversation.": "No se pudo borrar la conversación.",
+  "Couldn't save your changes. Your message wasn't sent.": "No se pudieron guardar tus cambios. Tu mensaje no se envió.",
+  "The selection changed. Select the element again.": "Cambió la selección. Volvé a seleccionar el elemento.",
+  "Couldn't save the conversation.": "No se pudo guardar la conversación.",
+  "Add a blank slide": "Agregar un slide en blanco",
+  "Another edit was saved elsewhere. Copy your changes before reloading.": "Se guardó otra edición en otra pestaña. Copiá tus cambios antes de recargar.",
+  "Couldn't save this slide. Your changes are still here. Try again.": "No se pudo guardar el slide. Tus cambios siguen acá. Volvé a intentar.",
   "Use a hex color (#rgb or #rrggbb).": "Usá un color hexadecimal (#rgb o #rrggbb).",
   "Use a font name with 1–64 letters, numbers or spaces.": "Usá un nombre de fuente de 1 a 64 letras, números o espacios.",
   "Custom fonts need a valid family name and an uploaded WOFF2 or TTF file.": "Las fuentes personalizadas necesitan un nombre válido y un archivo WOFF2 o TTF subido.",

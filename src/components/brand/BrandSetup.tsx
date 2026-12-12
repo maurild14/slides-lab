@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useCallback } from "react";
 import { ChevronRight, ChevronLeft, Check, Palette } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -45,17 +45,17 @@ const COLOR_FIELDS: { key: keyof BrandConfig["colors"]; label: string }[] = [
   { key: "surface", label: "Surface" },
 ];
 
-export function BrandSetup({ open, onComplete, initialBrand }: BrandSetupProps) {
+export function BrandSetup(props: BrandSetupProps) {
+  return props.open ? <BrandWizard {...props} /> : null;
+}
+
+function BrandWizard({ open, onComplete, initialBrand }: BrandSetupProps) {
   const t = useT();
   const [step, setStep] = useState(0);
   const [brand, setBrand] = useState<BrandConfig>(initialBrand || DEFAULT_BRAND);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [fieldError, setFieldError] = useState<BrandValidationError | null>(null);
-
-  useEffect(() => {
-    if (initialBrand) setBrand(initialBrand);
-  }, [initialBrand]);
 
   const handleSave = useCallback(async () => {
     const invalid = brandValidationError(brand);

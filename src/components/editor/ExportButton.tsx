@@ -48,12 +48,12 @@ export function ExportButton({
     if (exporting || slideCount === 0) return;
     // The server renders from stored HTML, so anything still sitting in the
     // iframe has to reach it first or the export comes out stale.
-    await onBeforeExport?.();
     setExporting(true);
     setDone(false);
     setError(null);
 
     try {
+      await onBeforeExport?.();
       const response = await fetch(`/api/carousels/${carouselId}/export`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -90,9 +90,9 @@ export function ExportButton({
   const disabled = exporting || slideCount === 0;
 
   return (
-    <div className="flex items-center gap-1.5">
+    <div className="flex max-w-[66%] items-center gap-1.5">
       {error && (
-        <span className="flex items-center gap-1 text-label text-destructive" role="alert">
+        <span className="flex max-h-10 min-w-0 items-center gap-1 overflow-y-auto text-label text-destructive" role="alert">
           <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden />
           {error}
         </span>
@@ -115,17 +115,17 @@ export function ExportButton({
             {exporting ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                {t("Exporting…")}
+                <span className="max-md:sr-only">{t("Exporting…")}</span>
               </>
             ) : done ? (
               <>
                 <Check className="h-4 w-4" aria-hidden />
-                {t("Done")}
+                <span className="max-md:sr-only">{t("Done")}</span>
               </>
             ) : (
               <>
                 <Download className="h-4 w-4" aria-hidden />
-                {t("Export PNG")}
+                <span className="max-md:sr-only">{t("Export PNG")}</span>
               </>
             )}
           </span>
@@ -160,7 +160,7 @@ export function ExportButton({
                 <MenuLabel>
                   {t("Only slide {n}", { n: activeSlideNumber ?? "" })}
                 </MenuLabel>
-                {(["png", "jpg", "png-transparent"] as Format[]).map((f) => (
+                {(["png", "jpg", "png-transparent", "pdf"] as Format[]).map((f) => (
                   <MenuItem key={f} onSelect={() => run(f, activeSlideId)}>
                     {t(LABELS[f])}
                   </MenuItem>

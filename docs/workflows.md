@@ -61,7 +61,14 @@ straight from `src/lib/*.ts`, which is why `slide-audit-rules.ts` and
 Anything touching rendering, export or the agent loop also needs a real run: one
 carousel, a few slides, an export.
 
-With one server running on :3000, the browser/API regression scripts are:
+On an isolated installation with a running server on port 3000, run these checks.
+The storage check creates an upload and temporarily changes the brand.
+
+- `node scripts/check-persistence.mjs` covers creation without an engine, previews, conflicts, history, reflow and pending writes.
+- `node scripts/check-storage.mjs http://127.0.0.1:3000` exercises concurrent writes, validation, conflict detection and image metadata.
+- `node scripts/check-chat.mjs` uses simulated API responses for engine selection, history, reference changes and failures.
+
+Other browser and API checks include
 `node scripts/check-editor.mjs` (editing, gestures and live agent layers),
 `node scripts/check-uploads.mjs` (runtime files, content types, CSP and paths),
 and `node scripts/check-brand.mjs` (invalid PUTs and field-local wizard errors).

@@ -1,6 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // The default development badge covers the first slide’s action buttons.
+  devIndicators: false,
   serverExternalPackages: ["sharp", "archiver", "puppeteer"],
   experimental: {
     // src/proxy.ts makes Next buffer every /api body, truncating past 10MB by

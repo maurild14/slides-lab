@@ -81,6 +81,7 @@ try {
   assert.equal((await alertFor(heading)).invalid, "true");
   assert.equal((await alertFor(heading)).role, "alert");
   assert.match((await alertFor(heading)).text, /font name/);
+  await page.waitForFunction(select => Array.from(select.options).some(o => o.value === "Inter"), {}, heading);
   await heading.select("Inter");
   await next(); // Logo.
   await next(); // Style.

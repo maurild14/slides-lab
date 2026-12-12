@@ -354,3 +354,19 @@ body {
 [data-oc-busy="marquee"] {
   cursor: crosshair !important;
 }
+
+/* Keep the canvas measurable even when both tool panels are open. */
+.editor-workspace > div:first-child > nav {
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+@media (width < 48rem) {
+  .editor-workspace > div:first-child > .w-panel {
+    position: absolute;
+    inset-block: 0;
+    left: var(--spacing-rail);
+    z-index: var(--z-chrome);
+    max-width: calc(100% - var(--spacing-rail));
+  }
+}

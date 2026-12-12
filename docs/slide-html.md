@@ -32,9 +32,10 @@ Produces the full document:
   families found in the markup; **export** gets `inlineFontCss` — base64
   `@font-face` rules, because a screenshot cannot wait on a CDN.
 
-`extractFontFamilies()` scans `font-family` declarations, splits on commas and
-drops the CSS generics. It is a regex over the source, so a family assembled at
-runtime will not be found — declare families literally.
+`extractFontFamilies()` scans literal `font-family` declarations and `font`
+shorthands, decodes attribute quotes and skips system families. The editable
+iframe stays mounted while editing. `updateSlideFonts()` adds missing stylesheets
+there on each committed change, including undo and redo.
 
 ## Rendering surfaces
 

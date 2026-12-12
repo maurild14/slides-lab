@@ -26,7 +26,7 @@ slide nobody can reproduce in the PNG would be worse than no warning at all.
 | `png` (default) | 1080×1080 / 1080×1350 / 1080×1920 |
 | `png-transparent` | Chrome skips the default white backdrop |
 | `jpg` | `quality` 1–100 |
-| `pdf` | Always one file, the whole carousel |
+| `pdf` | One file for the whole carousel or the requested slide |
 
 One slide is one file, several are a ZIP (`archiver`, compression level 5).
 
@@ -40,9 +40,10 @@ honest result.
 concurrent screenshots hang until the protocol timeout. Do not "optimise" this
 into a `Promise.all`.
 
-**Images must be inlined with `replaceAll`, not `replace`.** The same file used
-by two elements would otherwise leave the second reference pointing at a path
-that no longer resolves once the document is loaded from memory.
+**Inline every occurrence.** Replace each complete reference, including any
+query string or fragment. Strip that suffix for disk reads only. Matching the
+whole reference keeps two uses of the same file with different suffixes from
+corrupting each other's data URLs.
 
 **`findUploadRefs()` has to match all four quote forms.** The canvas stores what
 the browser reserialises, so a style it touched comes back as `url(&quot;…&quot;)`;

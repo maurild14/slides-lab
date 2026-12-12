@@ -3,7 +3,7 @@
 import { useT } from "@/components/locale-provider";
 import { useCallback, useState } from "react";
 import { ChevronLeft, ChevronRight, Sparkles } from "lucide-react";
-import { IconButton } from "@/components/ui/button";
+import { Button, IconButton } from "@/components/ui/button";
 import { SlideRenderer } from "./SlideRenderer";
 import { SafeZoneOverlay } from "./SafeZoneOverlay";
 import type { Slide, AspectRatio } from "@/types/carousel";
@@ -11,6 +11,9 @@ import { DIMENSIONS } from "@/types/carousel";
 
 interface CarouselPreviewProps {
   slides: Slide[];
+  canvasHtml?: string;
+  canvasRevision: number;
+  onAddBlank?: () => void;
   aspectRatio: AspectRatio;
   activeIndex: number;
   onActiveChange: (index: number) => void;
@@ -27,6 +30,9 @@ interface CarouselPreviewProps {
 
 export function CarouselPreview({
   slides,
+  canvasHtml,
+  canvasRevision,
+  onAddBlank,
   aspectRatio,
   activeIndex,
   onActiveChange,
@@ -57,15 +63,15 @@ export function CarouselPreview({
 
   if (!slide) {
     return (
-      <div className="flex flex-1 items-center justify-center bg-(--canvas-bg)">
+      <div className="flex min-w-0 flex-1 items-center justify-center overflow-y-auto bg-(--canvas-bg)">
         <div className="max-w-xs p-8 text-center">
           <div className="mx-auto mb-4 flex h-16 w-20 items-center justify-center rounded-lg border-2 border-dashed border-muted-foreground/30">
             <span className="text-display opacity-30">+</span>
           </div>
           <p className="text-title font-semibold">{t("No slides yet")}</p>
-          <p className="mt-1.5 text-body text-muted-foreground">
-            {t("Ask the assistant for the first one from the chat, then edit it right here.")}
-          </p>
+          {onAddBlank && (
+            <Button className="mt-3" onClick={onAddBlank}>{t("Add a blank slide")}</Button>
+          )}
         </div>
       </div>
     );
@@ -75,8 +81,8 @@ export function CarouselPreview({
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-(--canvas-bg)">
       <div ref={viewportRef} className="relative min-h-0 flex-1 overflow-hidden">
         <SlideRenderer
-          key={slide.id}
-          html={slide.html}
+          key={`${slide.id}:${canvasRevision}`}
+          html={canvasHtml ?? slide.html}
           aspectRatio={aspectRatio}
           // Keep the document readable during generation; SlideCanvas and the
           // panels already disable mutations while this slide is locked.

@@ -58,7 +58,7 @@ export function CaptionPanel({ caption, hashtags }: CaptionPanelProps) {
       </button>
 
       {expanded && (
-        <div className="space-y-3 px-4 pb-3">
+        <div className="max-h-[28dvh] space-y-3 overflow-y-auto px-4 pb-3 wrap-anywhere">
           {hasCaption && (
             <div>
               <div className="mb-1 flex items-center justify-between">
@@ -87,7 +87,7 @@ export function CaptionPanel({ caption, hashtags }: CaptionPanelProps) {
                   done={copied === "hashtags"}
                   label={t("Copy all")}
                   onClick={() =>
-                    handleCopy(hashtags!.map((h) => `#${h}`).join(" "), "hashtags")
+                    handleCopy(hashtags!.map((h) => `#${h.replace(/^#+/, "")}`).join(" "), "hashtags")
                   }
                 />
               </div>
@@ -97,7 +97,7 @@ export function CaptionPanel({ caption, hashtags }: CaptionPanelProps) {
                     key={tag}
                     className="rounded-full bg-accent-soft px-2 py-0.5 text-micro text-accent"
                   >
-                    #{tag}
+                    #{tag.replace(/^#+/, "")}
                   </span>
                 ))}
               </div>

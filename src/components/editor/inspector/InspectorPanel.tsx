@@ -29,6 +29,8 @@ interface InspectorPanelProps {
   swatches: { color: string; name: string }[];
   onUpload: (file: File) => Promise<string | null>;
   saving?: boolean;
+  canRevert: boolean;
+  saveError: boolean;
 }
 
 /**
@@ -49,6 +51,8 @@ export function InspectorPanel({
   swatches,
   onUpload,
   saving,
+  canRevert,
+  saveError,
 }: InspectorPanelProps) {
   const t = useT();
   const api = useElementStyle(selectedElement, iframeReadyTick, onMutate);
@@ -120,6 +124,7 @@ export function InspectorPanel({
           variant="ghost"
           size="sm"
           onClick={onUndo}
+          disabled={!canRevert}
           className="gap-1.5 px-2"
           title={t("Go back to the previous version saved on the server. To undo one step, use Ctrl Z.")}
         >
@@ -128,7 +133,7 @@ export function InspectorPanel({
         </Button>
         <div className="flex-1" />
         <span className="text-micro text-muted-foreground" aria-live="polite">
-          {saving ? t("Saving…") : t("Saved")}
+          {saveError ? t("Couldn't save") : saving ? t("Saving…") : t("Saved")}
         </span>
       </div>
     </section>

@@ -1,37 +1,20 @@
 import type { AspectRatio } from "@/types/carousel";
 import { DIMENSIONS } from "@/types/carousel";
 
-/**
- * Extract Google Font family names from slide HTML.
- * Looks for font-family declarations in inline styles and <style> tags.
- */
-export function extractFontFamilies(html: string): string[] {
-  const families = new Set<string>();
-  // Match font-family: "Font Name" or font-family: 'Font Name' or font-family: Font Name
-  const regex = /font-family:\s*['"]?([^;'"}\n]+?)['"]?\s*[;}"]/g;
-  let match;
-  while ((match = regex.exec(html)) !== null) {
-    const raw = match[1].trim();
-    // Split on commas and take non-generic font names
-    const generics = new Set([
-      "serif",
-      "sans-serif",
-      "monospace",
-      "cursive",
-      "fantasy",
-      "system-ui",
-      "inherit",
-      "initial",
-      "unset",
-    ]);
-    for (const part of raw.split(",")) {
-      const name = part.trim().replace(/['"]/g, "");
-      if (name && !generics.has(name.toLowerCase())) {
-        families.add(name);
-      }
-    }
+import { extractFontFamilies, fontUrl } from "./font-families";
+export { extractFontFamilies } from "./font-families";
+
+/** A stable editor iframe must also load families introduced after mount. */
+export function updateSlideFonts(doc: Document, html: string) {
+  const links = new Set(Array.from(doc.querySelectorAll<HTMLLinkElement>("link[rel=stylesheet]"), link => link.href));
+  for (const family of extractFontFamilies(html)) {
+    const url = fontUrl(family);
+    if (links.has(url)) continue;
+    const link = doc.createElement("link");
+    link.rel = "stylesheet";
+    link.href = url;
+    doc.head.appendChild(link);
   }
-  return Array.from(families);
 }
 
 /**
@@ -52,13 +35,9 @@ export function wrapSlideHtml(
     fontBlock = `<style>${options.inlineFontCss}</style>`;
   } else if (fontFamilies.length > 0) {
     // For preview: use Google Fonts CDN link
-    const params = fontFamilies
-      .map(
-        (f) =>
-          `family=${encodeURIComponent(f)}:wght@300;400;500;600;700;800`
-      )
-      .join("&");
-    fontBlock = `<link href="https://fonts.googleapis.com/css2?${params}&display=swap" rel="stylesheet">`;
+    fontBlock = fontFamilies
+      .map(family => `<link href="${fontUrl(family)}" rel="stylesheet">`)
+      .join("\n");
   }
 
   return `<!DOCTYPE html>
@@ -74,8 +53,5 @@ export function wrapSlideHtml(
     svg { pointer-events: all; }
   </style>
 </head>
-<body>
-  ${slideHtml}
-</body>
-</html>`;
+<body>${slideHtml}</body></html>`;
 }

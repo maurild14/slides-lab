@@ -10,6 +10,7 @@ import { IconButton } from "@/components/ui/button";
 interface TopBarProps {
   title?: string;
   showBack?: boolean;
+  onBack?: () => void;
   editable?: boolean;
   onTitleChange?: (newTitle: string) => void;
   onSettingsClick?: () => void;
@@ -18,6 +19,7 @@ interface TopBarProps {
 export function TopBar({
   title,
   showBack,
+  onBack,
   editable,
   onTitleChange,
   onSettingsClick,
@@ -48,7 +50,11 @@ export function TopBar({
     <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-surface px-4">
       {showBack && (
         <IconButton label={t("Back to home")} asChild>
-          <Link href="/">
+          <Link href="/" onNavigate={event => {
+            if (!onBack) return;
+            event.preventDefault();
+            onBack();
+          }}>
             <ArrowLeft className="h-4 w-4" aria-hidden />
           </Link>
         </IconButton>
@@ -69,7 +75,7 @@ export function TopBar({
                 setIsEditing(false);
               }
             }}
-            className="min-w-[12rem] border-b-2 border-accent bg-transparent py-0.5 text-body font-semibold outline-none"
+            className="min-w-0 w-full border-b-2 border-accent bg-transparent py-0.5 text-body font-semibold outline-none"
           />
         ) : editable ? (
           <button
