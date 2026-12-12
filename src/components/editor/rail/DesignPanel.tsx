@@ -13,6 +13,7 @@ import type { Template } from "@/types/template";
 import type { StylePreset } from "@/types/style-preset";
 
 interface Props {
+  templateRevision?: number;
   onClose: () => void;
   brand: BrandConfig;
   aspectRatio: AspectRatio;
@@ -39,6 +40,7 @@ function gradients(b: BrandConfig): { id: string; css: string }[] {
 }
 
 export function DesignPanel({
+  templateRevision,
   onClose,
   brand,
   aspectRatio,
@@ -49,13 +51,30 @@ export function DesignPanel({
 }: Props) {
   const t = useT();
   const [templates, setTemplates] = useState<Template[] | null>(null);
+  const [templateError, setTemplateError] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [presets, setPresets] = useState<StylePreset[] | null>(null);
 
   useEffect(() => {
-    fetch("/api/templates")
-      .then((r) => r.json())
-      .then((d: { templates?: Template[] }) => setTemplates(d.templates ?? []))
-      .catch(() => setTemplates([]));
+    const controller = new AbortController();
+    const { signal } = controller;
+    fetch("/api/templates", { signal })
+      .then((r) => {
+        if (!r.ok) throw new Error("Template request failed");
+        return r.json();
+      })
+      .then((d: { templates?: Template[] }) => {
+        if (signal.aborted) return;
+        setTemplates(d.templates ?? []);
+        setTemplateError(false);
+      })
+      .catch(() => {
+        if (!signal.aborted) setTemplateError(true);
+      });
+    return () => controller.abort();
+  }, [templateRevision, retry]);
+
+  useEffect(() => {
     fetch("/api/style-presets")
       .then((r) => r.json())
       .then((d: { presets?: StylePreset[] }) => setPresets(d.presets ?? []))
@@ -112,7 +131,14 @@ export function DesignPanel({
       </PanelGroup>
 
       <PanelGroup title={t("Templates")}>
-        {templates === null ? (
+        {templateError ? (
+          <div role="alert" className="text-label text-destructive">
+            {t("We couldn't load the templates")}{" "}
+            <button type="button" className="oc-focus cursor-pointer underline" onClick={() => setRetry((n) => n + 1)}>
+              {t("Retry")}
+            </button>
+          </div>
+        ) : templates === null ? (
           <div className="grid grid-cols-2 gap-2">
             {Array.from({ length: 4 }, (_, i) => (
               <div

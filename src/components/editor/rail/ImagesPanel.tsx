@@ -69,23 +69,27 @@ export function ImagesPanel({
   const [query, setQuery] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const loadImages = useCallback(async () => {
-    try {
-      const res = await fetch("/api/images");
-      const data: { images?: GalleryImage[] } = await res.json();
-      setImages(data.images ?? []);
-    } catch {
-      // a missing gallery is not worth an error state
-    }
-  }, []);
-
   useEffect(() => {
-    loadImages();
-  }, [loadImages]);
+    const controller = new AbortController();
+    fetch("/api/images", { signal: controller.signal })
+      .then((res) => res.json())
+      .then((data: { images?: GalleryImage[] }) => {
+        // A slow initial request may finish after an upload or generation.
+        setImages((current) => {
+          const known = new Set(current.map(({ url }) => url));
+          return [...current, ...(data.images ?? []).filter(({ url }) => !known.has(url))];
+        });
+      })
+      .catch(() => {
+        // Leave images uploaded during the request in place.
+      });
+    return () => controller.abort();
+  }, []);
 
   const acceptFiles = useCallback(
     async (files: FileList | File[] | null) => {
-      const list = Array.from(files ?? []).filter((f) => f.type.startsWith("image/"));
+      // Windows can omit the MIME type. /api/upload checks the file bytes.
+      const list = Array.from(files ?? []);
       if (list.length === 0) return;
       setUploading(true);
       setError(null);

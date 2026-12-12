@@ -17,7 +17,7 @@ interface PendingAttachment extends ChatAttachment {
 }
 
 interface ChatInputProps {
-  onSend: (message: string, attachments: ChatAttachment[]) => void;
+  onSend: (message: string, attachments: ChatAttachment[], accepted: () => void) => void;
   isStreaming: boolean;
   disabled?: boolean;
   textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
@@ -54,14 +54,13 @@ export function ChatInput({
   const [notice, setNotice] = useState<string | null>(null);
   const internalRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const previews = useRef(new Set<string>());
   const textareaRef = externalRef || internalRef;
 
   // Revoke object URLs on unmount
   useEffect(() => {
-    return () => {
-      attachments.forEach((a) => URL.revokeObjectURL(a.localPreview));
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    const urls = previews.current;
+    return () => urls.forEach((url) => URL.revokeObjectURL(url));
   }, []);
 
   const uploading = attachments.some((a) => a.uploading);
@@ -82,6 +81,7 @@ export function ChatInput({
     setNotice(null);
 
     const localPreview = URL.createObjectURL(file);
+    previews.current.add(localPreview);
     const tempId = `${Date.now()}-${Math.random()}`;
     const placeholder: PendingAttachment = {
       url: tempId,
@@ -118,6 +118,7 @@ export function ChatInput({
 
   const handleFiles = useCallback(
     (files: FileList | File[]) => {
+      if (disabled || isStreaming) return;
       // Everything goes through uploadFile, rejects included: it is the one
       // place that says out loud why a file did not make it.
       const available = MAX_ATTACHMENTS - attachments.length;
@@ -125,35 +126,34 @@ export function ChatInput({
         .slice(0, Math.max(available, 1))
         .forEach((f) => uploadFile(f));
     },
-    [attachments.length, uploadFile]
+    [attachments.length, disabled, isStreaming, uploadFile]
   );
 
-  const removeAttachment = useCallback((url: string) => {
-    setAttachments((prev) => {
-      const target = prev.find((a) => a.url === url);
-      if (target) URL.revokeObjectURL(target.localPreview);
-      return prev.filter((a) => a.url !== url);
-    });
-  }, []);
+  const removeAttachment = (preview: string) => {
+    previews.current.delete(preview);
+    URL.revokeObjectURL(preview);
+    setAttachments((prev) => prev.filter((a) => a.localPreview !== preview));
+  };
 
   const handleSubmit = () => {
     const trimmed = value.trim();
-    if (isStreaming || uploading) return;
-    if (!trimmed && attachments.length === 0) return;
+    if (!canSend) return;
     const sendable = attachments
       .filter((a) => !a.uploading && !a.error)
       .map(({ url, name }) => ({ url, name }));
-    onSend(trimmed, sendable);
-    attachments.forEach((a) => URL.revokeObjectURL(a.localPreview));
-    setAttachments([]);
-    setValue("");
-    if (textareaRef.current) {
-      textareaRef.current.style.height = "auto";
-    }
+    // Keep the draft and previews intact if saving the canvas fails.
+    onSend(trimmed, sendable, () => {
+      previews.current.forEach((url) => URL.revokeObjectURL(url));
+      previews.current.clear();
+      setAttachments([]);
+      setValue("");
+      setNotice(null);
+      if (textareaRef.current) textareaRef.current.style.height = "auto";
+    });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSubmit();
     }
@@ -170,10 +170,11 @@ export function ChatInput({
   const handlePaste = (e: React.ClipboardEvent) => {
     if (!e.clipboardData?.files?.length) return;
     const imageFiles = Array.from(e.clipboardData.files).filter((f) =>
-      ACCEPTED_TYPES.includes(f.type)
+      ACCEPTED_TYPES.includes(f.type) || ACCEPTED_EXT.test(f.name)
     );
     if (imageFiles.length > 0) {
       e.preventDefault();
+      e.stopPropagation();
       handleFiles(imageFiles);
     }
   };
@@ -238,7 +239,7 @@ export function ChatInput({
         <div className="flex flex-wrap gap-2 mb-2">
           {attachments.map((att) => (
             <div
-              key={att.url}
+              key={att.localPreview}
               // Not `overflow-hidden`: the remove button hangs off the corner.
               className="group relative rounded-lg border border-border bg-muted"
             >
@@ -265,7 +266,8 @@ export function ChatInput({
                   and on touch, with no other way to drop an attachment. */}
               <button
                 type="button"
-                onClick={() => removeAttachment(att.url)}
+                disabled={disabled}
+                onClick={() => removeAttachment(att.localPreview)}
                 className="oc-focus absolute -right-1.5 -top-1.5 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border border-surface bg-foreground text-background shadow-rest transition-colors hover:bg-destructive hover:text-white"
                 aria-label={t("Remove {name}", { name: att.name })}
               >

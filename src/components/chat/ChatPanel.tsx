@@ -1,14 +1,14 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect } from "react";
 import { ChatMessage } from "./ChatMessage";
-import { ChatInput, type ChatAttachment } from "./ChatInput";
+import { ChatInput } from "./ChatInput";
+import { useConversation, type ConversationProps } from "./use-conversation";
 import { ReferenceImages } from "./ReferenceImages";
 import { EngineSelector } from "./EngineSelector";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { AlertCircle, Plug } from "lucide-react";
-import type { ChatMessage as Message, ReferenceImage } from "@/types/carousel";
-import type { EngineId, EngineStatus } from "@/lib/agents";
+import type { ReferenceImage } from "@/types/carousel";
 import { useLocale, useT } from "@/components/locale-provider";
 
 /** ms → "45s" / "3:12", for the how-long-has-this-been-running clock. */
@@ -31,23 +31,10 @@ function formatTokens(n: number, sep: string): string {
  */
 const STATUS_VERB = /^(Writing|Viewing|Generating image|Saving image|Searching the web)/;
 
-type Usage = { tokens: number; planUsedPct?: number; planLabel?: string };
-
-interface ChatPanelProps {
-  carouselId: string;
+interface ChatPanelProps extends ConversationProps {
   referenceImages?: ReferenceImage[];
-  engines: EngineStatus[];
-  /** Awaited before the request goes out: last chance to save manual edits. */
-  onBeforeSend?: () => Promise<void>;
-  onStreamStart?: () => void;
-  onStreamEnd?: () => void;
+  onReferencesChange?: () => void;
   chatInputRef?: React.RefObject<HTMLTextAreaElement | null>;
-  /**
-   * The element the user has selected, handed to the agent as context so a
-   * request can be "hacelo más grande" instead of a description of which
-   * heading you mean.
-   */
-  context?: { label: string; html: string } | null;
   onClearContext?: () => void;
   /** Hosted inside a panel that already draws the title. */
   embedded?: boolean;
@@ -59,155 +46,26 @@ interface ChatPanelProps {
 }
 
 export function ChatPanel({
-  carouselId,
-  engines,
   referenceImages = [],
-  onBeforeSend,
-  onStreamStart,
-  onStreamEnd,
+  onReferencesChange,
   chatInputRef,
-  context,
   onClearContext,
   embedded = false,
   visible = true,
+  ...conversation
 }: ChatPanelProps) {
   const t = useT();
   const { locale } = useLocale();
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [loaded, setLoaded] = useState(false);
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [sessionId, setSessionId] = useState<string | null>(null);
-  const [status, setStatus] = useState<{ text: string; at: number } | null>(
-    null
-  );
+  const { carouselId, engines, context } = conversation;
+  const {
+    messages, isStreaming, disabled, status, error,
+    settings, send, stop, clear,
+  } = useConversation(conversation);
+  const { engine, model, effort, usage } = settings;
   const [now, setNow] = useState(() => Date.now());
-  const [engine, setEngine] = useState<EngineId>("claude");
-  // "" is the engine's own default: the CLI reads its own config and we pass
-  // no flag. Both are validated again server-side before they reach argv.
-  const [model, setModel] = useState("");
-  const [effort, setEffort] = useState("");
-  const [usage, setUsage] = useState<Usage>({ tokens: 0 });
-  const [error, setError] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const abortRef = useRef<AbortController | null>(null);
-
-  // Sessions are per engine: a Claude session id means nothing to Codex.
-  const sessionKey = `chat-session-${carouselId}-${engine}`;
-  const usageKey = `chat-usage-${carouselId}-${engine}`;
-  // So is the model — `opus` means nothing to Codex and `gpt-6-astra` means
-  // nothing to Claude. The effort levels do line up, but keying them the same
-  // way keeps one rule for the whole panel.
-  const modelKey = `chat-model-${carouselId}-${engine}`;
-  const effortKey = `chat-effort-${carouselId}-${engine}`;
   const anyEngineAvailable = engines.some((e) => e.available);
-
-  // The history lives with the carousel on disk, so it survives a reload and
-  // a different browser. The old localStorage log is deliberately NOT read as
-  // a fallback: it resurrected month-old conversations every time the stored
-  // history happened to be empty.
-  useEffect(() => {
-    const storedEngine = localStorage.getItem(`chat-engine-${carouselId}`);
-    if (storedEngine === "claude" || storedEngine === "codex") {
-      setEngine(storedEngine);
-    }
-
-    let cancelled = false;
-    setLoaded(false);
-    (async () => {
-      let history: Message[] = [];
-      try {
-        const res = await fetch(`/api/carousels/${carouselId}`);
-        if (res.ok) history = (await res.json()).chatMessages ?? [];
-      } catch {
-        // offline: start empty rather than with an unrelated conversation
-      }
-      if (cancelled) return;
-      // Never replace what is already on screen. A remount — Fast Refresh, a
-      // parent that re-keys — would otherwise drop the live conversation and
-      // show the stored one in its place.
-      setMessages((prev) => (prev.length > 0 ? prev : history));
-      setLoaded(true);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [carouselId]);
-
-  // Follow the engine's own session when it (or the carousel) changes
-  useEffect(() => {
-    setSessionId(localStorage.getItem(sessionKey));
-  }, [sessionKey]);
-
-  // Tokens are a running total for the session, so they live where the session
-  // id lives. The plan percentage is a live reading; the last one is kept only
-  // so the line is not blank until the first turn of a reloaded page ends.
-  useEffect(() => {
-    try {
-      setUsage(JSON.parse(localStorage.getItem(usageKey) ?? "") as Usage);
-    } catch {
-      setUsage({ tokens: 0 });
-    }
-  }, [usageKey]);
-
-  // Follow the engine's own model and effort the same way the session does.
-  useEffect(() => {
-    setModel(localStorage.getItem(modelKey) ?? "");
-    setEffort(localStorage.getItem(effortKey) ?? "");
-  }, [modelKey, effortKey]);
-
-  const handleEngineChange = useCallback(
-    (next: EngineId) => {
-      setEngine(next);
-      localStorage.setItem(`chat-engine-${carouselId}`, next);
-    },
-    [carouselId]
-  );
-
-  const handleModelChange = useCallback(
-    (next: string) => {
-      setModel(next);
-      localStorage.setItem(modelKey, next);
-    },
-    [modelKey]
-  );
-
-  const handleEffortChange = useCallback(
-    (next: string) => {
-      setEffort(next);
-      localStorage.setItem(effortKey, next);
-    },
-    [effortKey]
-  );
-
-  // Save whenever the log settles. Debounced, so a stream writes once when it
-  // stops instead of once per token.
-  useEffect(() => {
-    if (!loaded) return;
-    const timer = setTimeout(() => {
-      fetch(`/api/carousels/${carouselId}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chatMessages: messages }),
-      }).catch(() => {
-        // a failed history write is not worth an error line in the chat
-      });
-    }, 600);
-    return () => clearTimeout(timer);
-  }, [messages, loaded, carouselId]);
-
-  const handleClearChat = useCallback(() => {
-    setMessages([]);
-    setSessionId(null);
-    localStorage.removeItem(`chat-messages-${carouselId}`);
-    localStorage.removeItem(sessionKey);
-    setUsage({ tokens: 0 });
-    localStorage.removeItem(usageKey);
-  }, [carouselId, sessionKey, usageKey]);
-
-  const handleStopGenerating = useCallback(() => {
-    abortRef.current?.abort();
-  }, []);
 
   // Auto-scroll to bottom. `visible` is a dependency because a hidden panel
   // has no scrollHeight: without it you come back from another tab to a
@@ -216,7 +74,7 @@ export function ChatPanel({
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages, visible]);
+  }, [messages, visible, error]);
 
   // The stream goes fully silent while the model writes a long slide — 3.9 min
   // on a measured run — so the last status line looks frozen and the run looks
@@ -226,203 +84,6 @@ export function ChatPanel({
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, [isStreaming]);
-
-  const handleSend = useCallback(
-    async (message: string, attachments: ChatAttachment[] = []) => {
-      if (isStreaming) return;
-      setError(null);
-      setIsStreaming(true);
-      await onBeforeSend?.();
-      onStreamStart?.();
-
-      // Add user message
-      const userMsg: Message = {
-        id: crypto.randomUUID(),
-        role: "user",
-        content: message,
-        attachments: attachments.length > 0 ? attachments : undefined,
-      };
-      setMessages((prev) => [...prev, userMsg]);
-
-      // Add empty assistant message for streaming
-      const assistantId = crypto.randomUUID();
-      setMessages((prev) => [
-        ...prev,
-        { id: assistantId, role: "assistant", content: "" },
-      ]);
-
-      // What the user sees is what they typed; what the agent gets also
-      // carries the selected element's markup.
-      const outgoing = context
-        ? `Work on this element of the current slide:
-
-\`\`\`html
-${context.html}
-\`\`\`
-
-${message}`
-        : message;
-
-      abortRef.current = new AbortController();
-
-      try {
-        const response = await fetch("/api/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            message: outgoing,
-            sessionId,
-            carouselId,
-            engine,
-            model,
-            effort,
-            attachments,
-          }),
-          signal: abortRef.current.signal,
-        });
-
-        if (!response.ok) {
-          const err = await response.json().catch(() => ({}));
-          throw new Error(
-            (err as { error?: string }).error ||
-              t("Couldn't connect to the AI engine.")
-          );
-        }
-
-        const reader = response.body?.getReader();
-        if (!reader) throw new Error("No response stream");
-
-        const decoder = new TextDecoder();
-        let accumulated = "";
-        let buffer = "";
-
-        // Every SSE frame we emit is a `data:` line — the `event:` line only
-        // labels it. One branch handles them all; splitting on the event name
-        // is what made the sessionId handler unreachable before.
-        const handleLine = (line: string) => {
-          if (!line.startsWith("data: ")) return;
-          let data: Record<string, unknown>;
-          try {
-            data = JSON.parse(line.slice(6));
-          } catch {
-            return;
-          }
-
-          if (typeof data.sessionId === "string" && data.sessionId) {
-            setSessionId(data.sessionId);
-            localStorage.setItem(sessionKey, data.sessionId);
-          }
-
-          if (typeof data.error === "string") {
-            // server-side failures arrive as `event: error`; without this
-            // the chat just goes silent and looks stuck
-            setError(
-              typeof data.stderr === "string"
-                ? `${data.error} — ${data.stderr}`
-                : data.error
-            );
-            return;
-          }
-
-          if (data.type === "usage") {
-            setUsage((prev) => {
-              // `totalTokens` is the engine's own running total and replaces
-              // ours; `tokens` is one turn and adds to it.
-              const next: Usage = {
-                tokens:
-                  typeof data.totalTokens === "number"
-                    ? data.totalTokens
-                    : prev.tokens +
-                      (typeof data.tokens === "number" ? data.tokens : 0),
-                planUsedPct:
-                  typeof data.planUsedPct === "number"
-                    ? data.planUsedPct
-                    : prev.planUsedPct,
-                planLabel:
-                  typeof data.planLabel === "string"
-                    ? data.planLabel
-                    : prev.planLabel,
-              };
-              localStorage.setItem(usageKey, JSON.stringify(next));
-              return next;
-            });
-            return;
-          }
-
-          if (data.type === "status" && typeof data.text === "string") {
-            const text = data.text;
-            // Repeating the same line (an item announced on both start and
-            // completion) must not restart the clock, or it never reads true.
-            setStatus((prev) =>
-              prev?.text === text ? prev : { text, at: Date.now() }
-            );
-            return;
-          }
-
-          if (
-            (data.type === "token" || data.type === "result") &&
-            typeof data.text === "string"
-          ) {
-            // `result` restates the whole turn; `token` appends to it.
-            accumulated =
-              data.type === "result" ? data.text : accumulated + data.text;
-            setStatus(null);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId ? { ...m, content: accumulated } : m
-              )
-            );
-          }
-        };
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() ?? "";
-
-          for (const line of lines) handleLine(line);
-        }
-
-        if (buffer.trim()) {
-          for (const line of buffer.split("\n")) handleLine(line);
-        }
-      } catch (err) {
-        // Either way the bubble we opened for the answer has to go if nothing
-        // ever landed in it — "Detener" used to leave an empty one behind for
-        // the rest of the conversation.
-        setMessages((prev) =>
-          prev.filter((m) => m.id !== assistantId || m.content.length > 0)
-        );
-        if (err instanceof Error && err.name === "AbortError") return;
-        setError(
-          err instanceof Error ? err.message : t("An unexpected error occurred")
-        );
-      } finally {
-        setIsStreaming(false);
-        setStatus(null);
-        abortRef.current = null;
-        onStreamEnd?.();
-      }
-    },
-    [
-      isStreaming,
-      sessionId,
-      sessionKey,
-      usageKey,
-      engine,
-      model,
-      effort,
-      carouselId,
-      onBeforeSend,
-      onStreamStart,
-      onStreamEnd,
-      context,
-      t,
-    ]
-  );
 
   if (!anyEngineAvailable) {
     return (
@@ -468,7 +129,8 @@ ${message}`
     <button
       type="button"
       onClick={() => setConfirmClear(true)}
-      className="oc-focus cursor-pointer rounded px-1.5 py-0.5 text-micro text-muted-foreground transition-colors hover:text-destructive"
+      disabled={disabled}
+      className="oc-focus cursor-pointer rounded px-1.5 py-0.5 text-micro text-muted-foreground transition-colors hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
     >
       {t("Clear the conversation")}
     </button>
@@ -501,7 +163,7 @@ ${message}`
         description={t("This carousel's history is deleted and the AI starts with no memory of what was said. The slides are not touched.")}
         confirmLabel={t("Clear")}
         variant="destructive"
-        onConfirm={handleClearChat}
+        onConfirm={clear}
       />
 
       <div className="px-4 py-3 border-b border-border">
@@ -520,12 +182,12 @@ ${message}`
         <EngineSelector
           engines={engines}
           value={engine}
-          onChange={handleEngineChange}
+          onChange={settings.changeEngine}
           model={model}
-          onModelChange={handleModelChange}
+          onModelChange={(value) => settings.changeChoice("model", value)}
           effort={effort}
-          onEffortChange={handleEffortChange}
-          disabled={isStreaming}
+          onEffortChange={(value) => settings.changeChoice("effort", value)}
+          disabled={disabled}
         />
         {usageLine && (
           <p
@@ -542,7 +204,7 @@ ${message}`
       <ReferenceImages
         carouselId={carouselId}
         images={referenceImages}
-        onImagesChange={() => onStreamEnd?.()}
+        onImagesChange={onReferencesChange}
       />
 
       <div ref={scrollRef} className="flex-1 overflow-y-auto">
@@ -612,10 +274,11 @@ ${message}`
       )}
 
       <ChatInput
-        onSend={handleSend}
+        onSend={send}
+        disabled={disabled}
         isStreaming={isStreaming}
         textareaRef={chatInputRef}
-        onStop={handleStopGenerating}
+        onStop={stop}
       />
     </div>
   );

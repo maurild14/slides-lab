@@ -29,6 +29,11 @@ Two engines are registered in `src/lib/agents.ts`; the user picks per message.
 
 ## Picking a model and an effort level
 
+Wait for `/api/chat/check` before sending a turn. Prefer the user's last
+engine for this carousel if available, otherwise use the first available
+engine. Keep the original preference until the user changes it. Session IDs,
+usage, model and effort are scoped to the carousel and engine.
+
 The chat panel has three dropdowns: engine, model, effort. Model and effort
 both default to `""`, which passes **no flag at all** and leaves the CLI on
 whatever its own config names — that is the safe state, and the one to keep
@@ -57,6 +62,24 @@ Both flags are re-sent on a resumed session, so a thread follows the dropdowns
 instead of staying pinned to what it was created with. For Codex they must go
 **before** the `-` that switches the prompt to stdin — anything after it is
 read as prompt text.
+
+## Conversation lifecycle
+
+The editor provides the initial history from its carousel read. Opening a
+panel never writes history. The chat waits for manual edits to save before
+reading the selected element's HTML and slide ID. A failed save leaves the
+draft and its attachments in place. Reference image changes refresh the
+editor independently of the agent's start and end events.
+
+Persist the user turn immediately, then write the answer when the stream
+finishes. Serialize the writes and keep any partial reply on error or stop.
+The empty placeholder is only for rendering. Clearing writes the empty
+history immediately and drops both engines' local session IDs and usage,
+including unavailable engines. It keeps their model and effort preferences.
+
+With the app running locally, `node scripts/check-chat.mjs` checks these
+flows in Chromium. It intercepts API requests, so no CLI runs or user data
+changes. Set `SLIDES_QA_ORIGIN` for a port other than 3000 on `127.0.0.1`.
 
 ## The `Engine` contract
 

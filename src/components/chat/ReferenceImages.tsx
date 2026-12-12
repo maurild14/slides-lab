@@ -13,7 +13,7 @@ const MAX_FILE_SIZE = 20 * 1024 * 1024;
 interface ReferenceImagesProps {
   carouselId: string;
   images: ReferenceImage[];
-  onImagesChange: () => void;
+  onImagesChange?: () => void;
 }
 
 export function ReferenceImages({
@@ -69,7 +69,7 @@ export function ReferenceImages({
           );
           return;
         }
-        onImagesChange();
+        onImagesChange?.();
       } catch {
         setError(t("Couldn't upload the image. Check the connection and try again."));
       } finally {
@@ -82,15 +82,16 @@ export function ReferenceImages({
   const handleRemove = useCallback(
     async (imageId: string) => {
       setError(null);
-      const res = await fetch(
-        `/api/carousels/${carouselId}/references?imageId=${imageId}`,
-        { method: "DELETE" }
-      );
-      if (!res.ok) {
+      try {
+        const res = await fetch(
+          `/api/carousels/${carouselId}/references?imageId=${imageId}`,
+          { method: "DELETE" }
+        );
+        if (!res.ok) throw new Error("Remove failed");
+        onImagesChange?.();
+      } catch {
         setError(t("Couldn't remove the image. Try again."));
-        return;
       }
-      onImagesChange();
     },
     [carouselId, onImagesChange, t]
   );

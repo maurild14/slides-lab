@@ -20,7 +20,7 @@ import { ImagesPanel } from "./ImagesPanel";
 import { BrandPanel } from "./BrandPanel";
 import { PanelShell } from "./panel-kit";
 import type { BrandConfig } from "@/types/brand";
-import type { AspectRatio, ReferenceImage } from "@/types/carousel";
+import type { AspectRatio, ChatMessage, ReferenceImage } from "@/types/carousel";
 import type { EngineStatus } from "@/lib/agents";
 
 export type RailTab = "design" | "elements" | "text" | "images" | "brand" | "ai";
@@ -54,8 +54,13 @@ interface Props {
   background: string;
 
   carouselId: string;
+  activeSlideId?: string | null;
+  templateRevision?: number;
+  initialMessages?: ChatMessage[];
   engines: EngineStatus[];
+  enginesReady?: boolean;
   referenceImages: ReferenceImage[];
+  onReferencesChange?: () => void;
   onBeforeSend: () => Promise<void>;
   onStreamStart: () => void;
   onStreamEnd: () => void;
@@ -87,8 +92,13 @@ export function ToolRail({
   onBackground,
   background,
   carouselId,
+  activeSlideId,
+  templateRevision,
+  initialMessages,
   engines,
+  enginesReady,
   referenceImages,
+  onReferencesChange,
   onBeforeSend,
   onStreamStart,
   onStreamEnd,
@@ -105,12 +115,11 @@ export function ToolRail({
       : null;
   }, [selection]);
 
-  const aiContext = useMemo(() => {
-    if (selection.length !== 1) return null;
-    const el = selection[0];
-    if (!el.isConnected) return null;
-    return { label: elementLabel(el, t), html: el.outerHTML };
-  }, [selection, t]);
+  // Keep the live element: style edits need not change the selection array.
+  const element = selection.length === 1 ? selection[0] : null;
+  const aiContext = element?.isConnected && activeSlideId
+    ? { label: elementLabel(element, t), element, slideId: activeSlideId }
+    : null;
 
   return (
     <div className="flex min-h-0 shrink-0">
@@ -147,6 +156,7 @@ export function ToolRail({
 
       {active === "design" && (
         <DesignPanel
+          templateRevision={templateRevision}
           onClose={close}
           brand={brand}
           aspectRatio={aspectRatio}
@@ -212,11 +222,15 @@ export function ToolRail({
       >
         <div className="flex min-h-0 flex-1 flex-col">
           <ChatPanel
+            key={carouselId}
             embedded
             visible={active === "ai"}
             carouselId={carouselId}
+            initialMessages={initialMessages}
             engines={engines}
+            enginesReady={enginesReady}
             referenceImages={referenceImages}
+            onReferencesChange={onReferencesChange}
             onBeforeSend={onBeforeSend}
             onStreamStart={onStreamStart}
             onStreamEnd={onStreamEnd}
